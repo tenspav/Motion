@@ -6,7 +6,8 @@
 
 <p align="center">
   <b>Real-time 30 → 60 FPS frame generation for Apple silicon, fast enough for live play.</b><br>
-  One Swift file: VideoToolbox motion search + Metal shaders, on the decoded YCbCr frames as they are.
+  One Swift file: VideoToolbox motion search + Metal shaders, on the decoded YCbCr frames as they are.<br>
+  Plus an open hook for a Neural Engine refiner (Motion AI).
 </p>
 
 <p align="center">
@@ -21,7 +22,7 @@
 
 ## Motion vs Apple (MacBook Air M2)
 
-Apple ships its own interpolator, `VTLowLatencyFrameInterpolation`. On a 1080p30 HDR gameplay recording (third-party game):
+Apple ships its own interpolator, `VTLowLatencyFrameInterpolation`. On a 1080p30 HDR gameplay recording (Clip A, driving):
 
 | | Motion v0.8-beta | Apple |
 |---|---|---|
@@ -40,7 +41,22 @@ The test is harsh on purpose: frames 1 and 3 rebuild frame 2, twice the motion o
 | Motion | **1.8 %** | **1** |
 | Apple | 9.8 % | 922 |
 
-(Live numbers from an earlier Motion version, v0.1-beta.)
+(Live numbers from an earlier Motion version, v0.1-beta. Motion v0.8-beta live, 2026-11-30: 11.50 / 14.50 ms per made frame, p50 / p95.)
+
+## Milestone: Motion AI (2026-11-30)
+
+> **Motion AI** is a second engine that plugs into Motion through the `MotionPairRefiner` hook. It reuses Motion's own motion fields, static-HUD state, subtitle mask and midpoint grid, runs a small model on the **Neural Engine**, and warps the frame on the GPU. Motion's own frame stays the fallback for every pair. In a live PS5 stream test it made frames faster than Motion v0.8:
+
+| Live PS5 stream, 2026-11-30 | Motion v0.8-beta | Motion AI |
+|---|---|---|
+| ⚡ Made frame p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
+| 🖥️ GPU time per made frame | 8.55 ms | **7.55 ms** |
+| 🔁 Repeated frames | | **0** |
+| ⏱️ Late, fell back to v0.8 | | 2 of 4,596 pairs |
+
+Poles, wires, fences and the minimap stayed clean. Pop-up UI boxes still break up on AI frames, so **Motion v0.8 stays the default** and Motion AI is an opt-in beta.
+
+**What is in this repo:** the refiner interface (`MotionPairRefiner`, `MotionRefineInputs`) and the per-pair fallback logic, documented in [MOTION.md](MOTION.md#refiner-hook-motion-ai-interface). **What is not:** the Motion AI model and its weights. With no refiner set, Motion's output is byte-identical (a test checks this). The full Motion AI log is in [MOTION_PROGRESS.md](MOTION_PROGRESS.md#motion-ai-a-neural-engine-refiner-on-motions-fields-2026-11-24-to-2026-11-30).
 
 ## What's new in v0.8-beta
 
@@ -51,6 +67,8 @@ The test is harsh on purpose: frames 1 and 3 rebuild frame 2, twice the motion o
 | 🚇 Tunnel exit (fade from grey, rising exposure) | 36.16 dB | **40.22 dB** (+4.1) |
 | 🗺️ Closing a full-screen map | 36.83 dB | **41.93 dB** (+5.1) |
 | 📍 Static map, dark-speck pixels per frame | up to 12,060 | **0** (12 of 12 pairs) |
+
+> **Minimap panel mask:** a translucent minimap panel in the lower-left corner is held still while it is detected, so world shadows seen through it cross-fade instead of tearing (same PSNR, about +0.1 ms).
 
 > **Fewer GPU drains, same pixels:** clears, the subtitle pre-test and the first search scores now overlap the hardware motion search; HUD reads are skipped when nothing is masked; two kernels are reordered. Output is bit-identical to v0.7, **0.6 to 1.1 ms faster** at p50.
 
@@ -63,15 +81,20 @@ The test is harsh on purpose: frames 1 and 3 rebuild frame 2, twice the motion o
 | Fused upsample + warp (`mfg_upwarp`) | 4.4 to 4.7 |
 | Waiting on the hardware motion search | ~2.3 |
 
-## Milestones
+## Milestones and changelog
 
-| Version | Highlights |
-|---|---|
-| **v0.8-beta** | Fade / exposure guard, fewer GPU drains, 120 FPS phase split (first frame 14.3 vs 24.8 ms p50, off by default) |
-| v0.7-beta | Never-blocking `trySubmit`, **clean repeat at hard cuts** (no ghost of two scenes), side-proof **subtitle fix**, canonical 10-bit `x420` |
-| v0.6-beta | Soft upsample, frame-edge fade and subtitle guard on by default; experimental 120 FPS (3 frames per pair, ~25 ms at 1080p) |
-| v0.5-beta | Faster pipeline, proven occlusion |
-| v0.4-beta | Clean frame borders, static HUD locked in place |
+| Version | Date | Highlights |
+|---|---|---|
+| **Motion AI** (milestone, not a release) | 2026-11-30 | Live PS5 test: 11.10 / 13.70 ms vs v0.8 11.50 / 14.50 ms, GPU 7.55 vs 8.55 ms, 0 repeats. Opt-in beta; weights not included |
+| **v0.8-beta** (update) | 2026-11-29 | Refiner hook `MotionPairRefiner` with per-pair fallback (no refiner: byte-identical); minimap panel mask; smoke tests (`swift test`) |
+| **v0.8-beta** | 2026-11-24 | Fade / exposure guard, fewer GPU drains (0.6 to 1.1 ms faster p50, bit-identical), 120 FPS phase split (first frame 14.3 vs 24.8 ms p50, off by default) |
+| v0.7-beta | 2026-11-24 | Never-blocking `trySubmit`, **clean repeat at hard cuts** (no ghost of two scenes), side-proof **subtitle fix**, canonical 10-bit `x420` |
+| v0.6-beta | 2026-11-24 | Soft upsample, frame-edge fade and subtitle guard on by default; experimental 120 FPS (3 frames per pair, ~25 ms at 1080p) |
+| v0.5-beta | 2026-11-23 | Faster pipeline (fused upsample + warp, no CPU waits), proven occlusion |
+| v0.4-beta | 2026-11-23 | Clean frame borders, static HUD locked in place; first public release |
+| v0.3-beta | 2026-11-23 | Dense anchored fields splatted to the midpoint (not released on its own) |
+| v0.2-beta | 2026-11-23 | 5×5 match window, guarded vector median, confidence fallback |
+| v0.1-beta | 2026-11-23 | First engine: VideoToolbox 16×16 motion, per-pixel selection, YCbCr warp |
 
 **Still in progress:** halos around fast cars, slow exposure ramps with motion, see-through layers over fast motion (a car's shadow, a translucent minimap), rows of identical objects, very thin fast poles.
 
@@ -118,17 +141,23 @@ motion.end()
 
 ```bash
 swift run -c release motion-bench your-clip.mp4 --count 300
+swift test   # GPU smoke tests: a synthetic pan, and a declining refiner gives byte-identical output
 ```
 
 This works with any 30 FPS recording up to 1080p. Add `--no-apple` to time Motion only. Tuning switches for A/B tests are environment variables, listed in [MOTION.md](MOTION.md#tuning-switches).
 
 ## Datasets & Credits
 
-Motion is hand-designed: classic motion estimation plus Metal shaders. Its quality and speed numbers come from recordings of PS5 gameplay streams captured for testing (the "the game" clip and a few other game recordings) and from a synthetic test scene generated in code. None of this footage is included in this repository, and no third-party dataset was used for the numbers above. Game footage belongs to its publishers.
+**Motion (this repository)** is hand-designed: classic motion estimation plus Metal shaders, with no trained weights. Its quality and speed numbers come from recordings of PS5 gameplay streams captured for testing (labelled neutrally here: "Clip A" is a driving clip, "Rec 1" to "Rec 7" are other gameplay recordings) and from a synthetic test scene generated in code. None of this footage is included. Game footage belongs to its publishers.
+
+**Motion AI (not in this repository)** was trained and evaluated on:
+- PS5 gameplay recordings captured for testing (the same kind of footage as above; not included).
+- Test streams from **Xiph.org Video Test Media** ([media.xiph.org/video/derf](https://media.xiph.org/video/derf/)). Thanks to Xiph.org and the content owners.
+- Test streams from the **UVG dataset** (Ultra Video Group, Tampere University; [ultravideo.fi](https://ultravideo.fi/dataset.html)), licensed CC BY-NC. Credit: A. Mercat, M. Viitanen and J. Vanne, "UVG dataset: 50/120fps 4K sequences for video codec analysis and development", ACM MMSys 2020. Because of the non-commercial license, no UVG footage and nothing trained on it is shipped in this repository.
 
 The motion estimation itself comes from Apple's VideoToolbox motion estimator; everything else is Metal and Swift in this repository.
 
-This section is kept up to date whenever footage used for benchmarks is added or changed.
+This section is kept up to date whenever footage used for benchmarks or training is added or changed.
 
 ## License
 

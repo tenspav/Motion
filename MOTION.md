@@ -2,7 +2,7 @@
 
 Motion is a real-time frame-generation engine for Apple silicon. It turns a 30 FPS game stream into 60 FPS by building one new frame between every two real frames. It is an alternative to Apple's built-in interpolator (`VTLowLatencyFrameInterpolation`), and it is currently in **beta**. It was built for low-latency PS5 Remote Play streaming and runs in the FramePortal app.
 
-**Current version: Motion v0.8-beta.** Motion is versioned separately from the app. It becomes v1.0, and the default engine, once it is visually as clean as Apple's.
+**Current version: Motion v0.8-beta.** Motion is versioned separately from the app. It is FramePortal's default engine and stays `-beta` until it is visually clean enough for v1.0.
 
 Engineering log and benchmark history: [MOTION_PROGRESS.md](MOTION_PROGRESS.md).
 
@@ -96,6 +96,20 @@ Per-stage GPU time on an M2 (1080p, v0.4 before the fused path):
 - **Pair-local subtitle guard (`P3_GLYPH`, `mfg_gseed` + `mfg_gfinal`, replaces the overlay lock):** in the lower band of the picture, bright strokes next to dark edges that the local world motion (the VideoToolbox vector that best explains the patch, zero excluded) does not explain are glyph seeds: steady (in A and B), onset (B only) or offset (A only). Grouped seeds make a mask, grown over unchanged pixels and bright strokes nearby. Steady glyph pixels take the plain blend, offset pixels take A, and no warp samples a glyph pixel of a frame that holds it (that side is dropped). The band rows run the guarded warp kernel only near a glyph row of this pair; all other rows run a copy compiled without it.
 - **Shadow retry (`P3_SHADOW`, off):** a zero-mean match for cells whose two best vectors disagree under a brightness change (shadow over road). Admitted cells keep both endpoints. Neutral on every bench clip, so it stays off.
 
+### Since v0.8: fade guard, minimap panel mask
+
+- **Fade and exposure guard (`MFG_FADE`):** see the switch table below. Pairs without a fade are bit-identical.
+- **Minimap panel mask (`MFG_PANEL`, on):** the lower-left panel box (x 30-450, y 820-1050 at 1080p, a typical minimap footprint) keeps the zero vector, with no moving override and no hole pull, while the previous pair saw at least 6 static-edge cells inside it. World shadows seen through a translucent panel then cross-fade instead of warping. Same PSNR on the bench clips, about +0.1 ms.
+
+### Refiner hook (Motion AI interface)
+
+The engine can hand every pair to an optional second engine, a **refiner**, through the `MotionPairRefiner` protocol (`refiner` property, nil by default). This is how FramePortal's Motion AI runs: a small model on the Neural Engine that refines Motion's own motion fields. The model and its weights are not part of this repository; only the interface is.
+
+- **What a refiner gets (`MotionRefineInputs`):** the pair's luma and chroma textures, its output planes (one per made frame), the VideoToolbox fields in both directions, the anchored fields, the guides, the static-HUD state, the subtitle-guard glyph mask and the phase of every made frame.
+- **Order of calls:** `begin` (take the pair or not), `encodeEarly` (optional, before the anchored search ends), `encode` (the pack, in the pair's command buffer), `attach`, `encodeMid` (Motion's final midpoint grid of each made frame), `encodeGlyph` (optional), then `refine(pair:deliver:)` or `cancel(made:)`.
+- **Per-pair fallback:** Motion's own warps go to a deferred command buffer that is committed only when the refiner declines, fails or is late. Motion's frame is always the fallback, and with no refiner set the engine output is byte-identical.
+- Motion's classify, hard-cut repeat, rejected pairs and fade guard decide first: a refiner only runs on a made pair. A fade-guard pair keeps the next 8 pairs on Motion (`MFG_AI_FADEHOLD`), so a fade runs on one path.
+
 ### Experimental: 120 FPS (4x mode)
 
 On a 120 Hz display Motion can make three frames per real pair instead of one: t = 0.25, 0.5 and 0.75 (30 → 120 FPS). In FramePortal it is an experimental setting, off by default, shown only when Motion is on and the display reaches 120 Hz; streams up to 4K. The API is `interpolate4(prev:cur:)`, which returns the three frames in order.
@@ -188,7 +202,7 @@ These are environment variables for A/B benchmarks. The defaults are what ships.
 | `MFG_SUBPIX` | 1 | Bit 16: parabolic sub-pixel fit (`MFG_SUBC` 0.04: winners under this cost only). |
 | `MFG_HOLE` | 1 | Bit 64: 1-ring pull for midpoint cells over `MFG_HOLEC` (0.08). |
 | `MFG_P3` | 7 | Pass 3 changes as a bit mask (on by default since v0.6: about +2.4 ms p50 / +2.7 ms p95 over the Pass 2 picture). The per-feature switches below override single bits. |
-| `MFG_SOFT` | 1 | Bit 1: soft upsample. `MFG_SOFTS` 0.06 (cost scale; 0.12 measured in v0.7: +0.03 dB gameplay, −0.3 dB synthetic object), `MFG_SOFTM` 2 / `MFG_SOFTMR` 0.3 (merge radius: px / share of the vector length), `MFG_SOFTTOP` 3 (entries warped, 2 or 3), `MFG_SOFTKMIN` 0 (weight under which an entry is dropped), `MFG_SOFTH` 0.004 (unchanged-pixel rule). `MFG_SOFTV2=0` runs the v0.5 loop (`MFG_SOFTK` 1: 3×3 tent, 0 = 2×2 bilinear), about 2 ms slower. |
+| `MFG_SOFT` | 1 | Bit 1: soft upsample. `MFG_SOFTS` 0.06 (cost scale; 0.12 measured in v0.7: +0.03 dB Clip A, −0.3 dB synthetic object), `MFG_SOFTM` 2 / `MFG_SOFTMR` 0.3 (merge radius: px / share of the vector length), `MFG_SOFTTOP` 3 (entries warped, 2 or 3), `MFG_SOFTKMIN` 0 (weight under which an entry is dropped), `MFG_SOFTH` 0.004 (unchanged-pixel rule). `MFG_SOFTV2=0` runs the v0.5 loop (`MFG_SOFTK` 1: 3×3 tent, 0 = 2×2 bilinear), about 2 ms slower. |
 | `MFG_GLYPH` | 1 | Bit 2: pair-local subtitle guard (v0.6; replaces v0.5's `MFG_LOCK`). `MFG_GBAND` 0.70,0.98 (rows, share of the height), `MFG_GSTROKE` 0.035, `MFG_GBRIGHT` 0.45, `MFG_GCENTER` 0.012, `MFG_GSHAPE` 0.025, `MFG_GWORLD` 0.02, `MFG_GMOVE` 2, `MFG_GBINS` 3, `MFG_GONSET` 1, `MFG_GGROW` 1, `MFG_GFINE` 0 (anti-copy per luma px). |
 | `MFG_EDGE` | 1 | Bit 4: frame-edge fade and distance weighting. |
 | `MFG_SHADOW` | 0 | Bit 8: shadow-over-road zero-mean retry (v0.6; replaces v0.5's `MFG_CMATCH`). `MFG_SHCORR` 0.75, `MFG_SHEZ` 0.012, `MFG_SHMARGIN` 0.004, `MFG_SHMD` 0.015, `MFG_SHTEX` 0.012, `MFG_SHFB` 1. Neutral on the benches. |
@@ -214,6 +228,10 @@ These are environment variables for A/B benchmarks. The defaults are what ships.
 | `MFG_FNORM` | 1 | Fade pair that is warped: B's guide is normalized to A (gain and offset per zone, bilinear between zone centres) and the VideoToolbox searches are redone on it (fade pairs only); every guide cost after it uses it too. The long-term HUD means keep the raw guide. |
 | `MFG_FXF` | 1 | Fade pair: the made frame is the clean cross-fade (1 − t)·A + t·B when an endpoint is flat (std under `MFG_FADEFLAT` 0.02), the zone correlation at zero motion is at least `MFG_FADEC` 0.90, or it is a still-picture fade. A hard cut still repeats A; a pair that would be rejected keeps the cross-fade. |
 | `MFG_FBLEND` | 1 | Fade pair that is warped: zones whose change departs from the common relation (a HUD fading in) blend toward the cross-fade, weight ramp `MFG_FADEB0` 0.25 to `MFG_FADEB1` 0.60 on \|Δlog contrast\| + 2·\|Δmean\|. |
+| `MFG_PANEL` | 1 | Minimap panel mask (see above). `0` turns it off. |
+| `MFG_AI_FADE` | hold | Refiner and the fade guard: `hold` keeps a fade-guard pair and the next `MFG_AI_FADEHOLD` (8) pairs on Motion; `ai` sends fade pairs to the refiner too (measured 5.9 dB below Motion's cross-fade on fade pairs); `0` decides per pair. |
+| `MFG_AI_GLYPH` | 0 | Refiner: subtitle hold on refined frames (`1`), or with the previous pair's mask (`prev`). |
+| `MFG_AI_PACKWAIT`, `MFG_AI_PACKOWN`, `MFG_AI_PREPSPLIT`, `MFG_AITRACE` | 0 | Refiner profiling only: buffer splits and a per-pair milestone trace. |
 | `MFG_SRC`, `MFG_DUMPSRC` | | v0.8: load the shader source from a file / write it out (fast MSL iteration). `MFG_PSOINFO=1` prints max threads per pipeline. |
 | `MFG_TG` | | Threadgroup shape per kernel for sweeps, e.g. `mfg_anchor=8x8,mfg_upwarp=32x4`. |
 | `MFG_VERBOSE` | 0 | 1 = print shader compile errors. |

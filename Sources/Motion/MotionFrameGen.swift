@@ -42,6 +42,9 @@ public final class MotionInterpolator: @unchecked Sendable {
     private let aPre: [MTLBuffer], gFlag: MTLBuffer, hudAny: MTLBuffer
     /// 4x phase split (MFG_PHASE): per phase, its own midpoint grid and grid-fix scratch.
     private var gridMid4: [MTLTexture] = [], gridFix4: [MTLTexture] = []
+    /// 4x with the refiner (Motion AI): the t = 0.25 / 0.75 phases' own P3_HUDPX scratch, so the three v0.8 warps can
+    /// run after all three selections (the deferred fallback warp buffer).
+    private var gridAlt4: [MTLTexture] = []
     private var cache: CVMetalTextureCache?
     private let session: VTMotionEstimationSession
     private var guidePool: CVPixelBufferPool?
@@ -54,7 +57,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     private let fTmp: MTLTexture, fTmpB: MTLTexture, gridMid: MTLTexture, gridFix: MTLTexture
     /// Subtitle guard (P3_GLYPH), per guide px (its 2×2 luma px): seed bits and the final glyph mask (bits 0-3: glyph
     /// in A, 4-7: glyph in B), and per 8×4 guide px bin of the band: any seed (horizontal grouping).
-    private let gSeed: MTLTexture, gMask: MTLTexture, gBins: MTLBuffer, gAny: MTLBuffer, gArgs: MTLBuffer
+    private let gSeed: MTLTexture, gMask: MTLTexture, gBins: MTLBuffer, gAny: MTLBuffer, gArgs: MTLBuffer, gAnyCache: MTLBuffer
     /// Guide rows of the subtitle band [top, bottom).
     private let band: SIMD2<Int32>
     /// P3_HUDPX: per midpoint cell, the moving vector a static-HUD cell gave up (flag in .w).
@@ -98,7 +101,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     nonisolated(unsafe) static var profile = ProcessInfo.processInfo.environment["MFG_PROFILE"] == "1"
     nonisolated(unsafe) static var stageMs: [String: [Double]] = [:]
     /// Bench only (MFG_FIELDDUMP=DIR, with `trace`): per pair, the guides, the raw VideoToolbox fields, the anchored
-    /// fields and the midpoint grid of each made frame to DIR (raw planes + DIR/pairs.csv). Never used live.
+    /// fields and the midpoint grid of each made frame to DIR. Format: docs/MOTION_FIELDDUMP.md. Never used live.
     nonisolated(unsafe) static var fieldDump = ProcessInfo.processInfo.environment["MFG_FIELDDUMP"].flatMap { $0.isEmpty ? nil : $0 }
     /// Bench-only: 1 = occlusion side map, 2 = chosen x vector, in the luma output.
     nonisolated(unsafe) static var debugView: Int32 = 0
@@ -107,7 +110,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     nonisolated(unsafe) static var smallBlocks = ProcessInfo.processInfo.environment["MFG_BLOCK"].map { $0 == "4" } ?? false
     /// 3×3 vector median on the selected field before the warp (MFG_SMOOTH=0 turns it off for A/B).
     /// Candidate block radius (1 = 3×3 blocks, 2 = 5×5) and match window (0 = 5-tap cross, 1 = 3×3 at 2 px,
-    /// 2 = 5×5 at 2 px: default, measured best on real the game footage).
+    /// 2 = 5×5 at 2 px: default, measured best on real gameplay footage).
     nonisolated(unsafe) static var candRadius = Int32(ProcessInfo.processInfo.environment["MFG_NB"] ?? (splat ? "0" : "1")) ?? 1
     /// Smoothness prior per guide px of distance from the local block field (MFG_LAMBDA, bench A/B).
     nonisolated(unsafe) static var lambda = Float(ProcessInfo.processInfo.environment["MFG_LAMBDA"] ?? "0.0004") ?? 0.0004
@@ -225,10 +228,58 @@ public final class MotionInterpolator: @unchecked Sendable {
     nonisolated(unsafe) static var anchorExit = ProcessInfo.processInfo.environment["MFG_AEXIT"] == "1"
     /// Static-HUD reads skipped while the previous pair's mask holds no masked cell (MFG_HUDSKIP).
     nonisolated(unsafe) static var hudSkip = ProcessInfo.processInfo.environment["MFG_HUDSKIP"] != "0"
+    /// Minimap panel (MFG_PANEL=0 off, v2.1.25): the lower-left panel box (x 30-450, y 820-1050 at 1080p, a typical
+    /// minimap footprint) is hard-masked (zero vector, no moving override) while the previous pair saw at least 6
+    /// static-edge cells inside it: world shadows seen through the translucent panel cross-fade instead of warping.
+    nonisolated(unsafe) static var panel = ProcessInfo.processInfo.environment["MFG_PANEL"] != "0"
     /// 4x: one splat traversal per direction for all three phases (MFG_SPLAT3).
     nonisolated(unsafe) static var splat3 = ProcessInfo.processInfo.environment["MFG_SPLAT3"] == "1"
     /// 4x: each phase in its own command buffer, delivered as soon as it is done, t = 0.25 first (MFG_PHASE).
     nonisolated(unsafe) static var phaseSplit = ProcessInfo.processInfo.environment["MFG_PHASE"] == "1"
+    /// Bench only (`--eval --live-ai`): the refiner also runs on pairs that dump their fields (MFG_FIELDDUMP), so the
+    /// live Motion AI path can be compared with the eval's own warp of the same pair. Off live.
+    nonisolated(unsafe) static var refineWhileDumping = false
+    /// Motion AI subtitle guard (MFG_AI_GLYPH=1; off by default, about 0.3 ms): the glyph passes run on AI pairs too
+    /// (the refiner holds text px).
+    /// Motion AI around fades (MFG_AI_FADE): default "hold": a fade / exposure pair (the fade guard's plan) and the
+    /// next `aiFadeHoldN` pairs stay with this engine, so a fade runs on one path (no per-pair AI / v0.8 switching
+    /// inside it); "ai": fade pairs go to the refiner too (measured 5.9 dB below v0.8's cross-fade on fade pairs);
+    /// "0": per pair (fade pairs alone to this engine, the b372ece behaviour). The v0.8 fallback keeps its cross-fade.
+    nonisolated(unsafe) static var aiFadeMode = ProcessInfo.processInfo.environment["MFG_AI_FADE"] ?? "hold"
+    nonisolated(unsafe) static var aiFadeHoldN = Int(ProcessInfo.processInfo.environment["MFG_AI_FADEHOLD"] ?? "") ?? 8
+    nonisolated(unsafe) static var aiGlyphHold = ["1", "prev"].contains(ProcessInfo.processInfo.environment["MFG_AI_GLYPH"] ?? "")
+    /// MFG_AI_GLYPH=prev: a refined pair's glyph passes run after its AI frames are out (idle GPU), and the next
+    /// pair's hold reads that mask; its found flag is copied to `gAnyCache` (CPU visible) wherever a mask is made.
+    nonisolated(unsafe) static var aiGlyphPrev = ProcessInfo.processInfo.environment["MFG_AI_GLYPH"] == "prev"
+    nonisolated(unsafe) static var aiPackWait = ProcessInfo.processInfo.environment["MFG_AI_PACKWAIT"] == "1"
+    nonisolated(unsafe) static var aiPackOwn = ProcessInfo.processInfo.environment["MFG_AI_PACKOWN"] == "1"
+    nonisolated(unsafe) static var aiPrepSplit = ProcessInfo.processInfo.environment["MFG_AI_PREPSPLIT"] == "1"
+    /// Bench only (MFG_AITRACE=1): per pair, host times of the pair's milestones (submit, run, buffers' GPU start /
+    /// end, ANE, AI warp, decision, delivery), for the Motion AI timeline. Off: one Bool test per milestone.
+    nonisolated(unsafe) static var aiTrace = ProcessInfo.processInfo.environment["MFG_AITRACE"] == "1"
+    private static let aiTraceLock = NSLock()
+    nonisolated(unsafe) private static var aiTraceRows: [Int: [String: CFTimeInterval]] = [:]
+    public static func aiMark(_ pair: Int, _ key: String, _ t: CFTimeInterval = CACurrentMediaTime()) {
+        guard aiTrace, pair >= 0 else { return }
+        aiTraceLock.withLock { aiTraceRows[pair, default: [:]][key] = t }
+    }
+    /// Bench: every pair's milestones (ms after its submit) as CSV rows `pair,key,ms`.
+    public static func aiTraceCSV() -> String {
+        let rows = aiTraceLock.withLock { aiTraceRows }
+        var out = "pair,key,ms\n"
+        for (p, r) in rows.sorted(by: { $0.key < $1.key }) {
+            guard let t0 = r["in"] else { continue }
+            for (k, t) in r.sorted(by: { $0.value < $1.value }) { out += String(format: "%d,%@,%.4f\n", p, k as NSString, (t - t0) * 1000) }
+        }
+        return out
+    }
+    /// The milestones, ms after the pair's submit: per key, the median and p95 over pairs >= `from`.
+    public static func aiTraceSummary(from: Int) -> [(String, Double, Double)] {
+        let rows = aiTraceLock.withLock { aiTraceRows }
+        var v: [String: [Double]] = [:]
+        for (p, r) in rows where p >= from { guard let t0 = r["in"] else { continue }; for (k, t) in r { v[k, default: []].append((t - t0) * 1000) } }
+        return v.map { k, a in let s = a.sorted(); return (k, s[s.count / 2], s[min(s.count - 1, Int(Double(s.count) * 0.95))]) }.sorted { $0.1 < $1.1 }
+    }
     /// Fewer GPU barriers (MFG_REORDER): the subtitle mask is grouped while the fields are splatted, the warp's
     /// indirect grids and the long-term means update run next to the grid fix, so the warp follows with no extra drain.
     nonisolated(unsafe) static var reorder = ProcessInfo.processInfo.environment["MFG_REORDER"] != "0"
@@ -311,7 +362,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             // search, 2 = after it), exact early exit of the anchored match, HUD-read skip; spare bench constants.
             ci(0, 49); ci(0, 50); cb(Self.anchorExit, 51); cb(Self.hudSkip, 52)
             for k in 53...56 { cb(env["MFG_X\(k)"] == "1", k) }
-            cf(ef("MFG_XF57", 0), 57); cb(Self.measReach, 58)
+            cf(ef("MFG_XF57", 0), 57); cb(Self.measReach, 58); cb(Self.panel, 59)
             func pso(_ n: String) throws -> MTLComputePipelineState {
                 let p = try dev.makeComputePipelineState(function: lib.makeFunction(name: n, constantValues: fc))
                 if let t = tgEnv[n] ?? Self.defaultTG[n] { tgs[ObjectIdentifier(p)] = t }
@@ -363,8 +414,9 @@ public final class MotionInterpolator: @unchecked Sendable {
         guard let lt = dev.makeTexture(descriptor: ld), let lt3 = dev.makeTexture(descriptor: ld),
               let gbuf = dev.makeBuffer(length: max(4, ((guide.width + 7) / 8) * ((Int(band.y - band.x) + 3) / 4) * 4), options: .storageModePrivate) else { return nil }
         guard let ganyb = dev.makeBuffer(length: 16, options: .storageModePrivate),
-              let gargs = dev.makeBuffer(length: 48, options: .storageModePrivate) else { return nil }
-        gSeed = lt; gMask = lt3; gBins = gbuf; gAny = ganyb; gArgs = gargs
+              let gargs = dev.makeBuffer(length: 48, options: .storageModePrivate),
+              let gcache = dev.makeBuffer(length: 16, options: .storageModeShared) else { return nil }
+        gSeed = lt; gMask = lt3; gBins = gbuf; gAny = ganyb; gArgs = gargs; gAnyCache = gcache
         gridSize = Size((guide.width + Self.grid - 1) / Self.grid, (guide.height + Self.grid - 1) / Self.grid)
         let gd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: gridSize.width, height: gridSize.height, mipmapped: false)
         gd.usage = [.shaderRead, .shaderWrite]; gd.storageMode = .private
@@ -394,8 +446,8 @@ public final class MotionInterpolator: @unchecked Sendable {
             pass4 = [q[0], mid, q[1]]
             // Phase split: the t = 0.5 grid stays alive while the t = 0.25 phase runs (own scratch per phase).
             for _ in 0..<2 {
-                guard let x = dev.makeTexture(descriptor: gd), let y = dev.makeTexture(descriptor: gd) else { return nil }
-                gridMid4.append(x); gridFix4.append(y)
+                guard let x = dev.makeTexture(descriptor: gd), let y = dev.makeTexture(descriptor: gd), let z = dev.makeTexture(descriptor: gd) else { return nil }
+                gridMid4.append(x); gridFix4.append(y); gridAlt4.append(z)
             }
         }
         CVMetalTextureCacheCreate(nil, nil, dev, nil, &cache)
@@ -431,6 +483,10 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// slot stays held (its scratch buffers may still be in use by the GPU) until the work really retires; until then
     /// `trySubmit` answers `.busy`, and the next admitted pair starts without the temporal seeds.
     public var watchdogMs = 250
+    /// Optional second engine on the pair's own fields (FramePortal's Motion AI): nil = this engine alone.
+    public var refiner: MotionPairRefiner?
+    /// The last delivered frame came from the refiner (false for this engine's frame, a cut repeat, a fallback).
+    public private(set) var lastRefined = false
 
     /// Midpoint of (prev, cur) as a new buffer in the decoder's own format (420v / x420), attachments from `cur`.
     /// Asynchronous: returns at once; the guides, the motion search, the GPU passes and the completion run on their
@@ -526,10 +582,10 @@ public final class MotionInterpolator: @unchecked Sendable {
         // Once the guides are done, both motion searches run (concurrently); the pair continues on the owner queue
         // when they and the frame textures below are ready, on whichever side gets there last.
         let ses = session
-        nonisolated(unsafe) let ugA = gA, ugB = gB                    // read-only guides for the detached task
         let ra = CVReadOnlyPixelBuffer(unsafeBuffer: gA), rb = CVReadOnlyPixelBuffer(unsafeBuffer: gB)
         cmd0.addCompletedHandler { [self] cb in
             let tg1 = CACurrentMediaTime()
+            if Self.aiTrace { Self.aiMark(j.index, "guide.gpuS", cb.gpuStartTime); Self.aiMark(j.index, "guide.gpuE", cb.gpuEndTime); Self.aiMark(j.index, "guide.cb", tg1) }
             if let e = cb.error {                                    // never hand a failed guide to the motion search
                 j.error = e
                 if j.arrive() { owner.async { [self] in run(j) } }
@@ -542,23 +598,29 @@ public final class MotionInterpolator: @unchecked Sendable {
                 func plan() {
                     guard Self.fade else { return }
                     let ts = CACurrentMediaTime()
-                    let p = Self.fadePlan(Self.lumaRelation(ugA, ugB))
+                    let p = Self.fadePlan(Self.lumaRelation(gA, gB))
                     if Self.trace { let d = (CACurrentMediaTime() - ts) * 1000; owner.async { Self.stageMs["cpu.fade", default: []].append(d) } }
                     j.fade = p
-                    if Self.fadeLog && p.trigger { print(p.log) }
+                    if Self.fadeLog && p.trigger { print("pair \(j.index) " + p.log) }
                 }
+                // vB's camera median and level (the anchored search's seed), here while A -> B may still run.
+                var xs: [Float] = [], ys: [Float] = []
+                func stats() { if let v = j.vB { j.fs = Self.fieldStats(v, &xs, &ys) } }
                 func search(_ rb: CVReadOnlyPixelBuffer, first: Bool) async throws {
                     if !Self.bothVT {                                       // one search; A -> B candidates = -vB
                         async let fB = ses.motion(of: rb, comparedTo: ra)
-                        if first { j.cut = Self.cutScore(ugA, ugB); plan() }  // while the search runs
+                        if first { j.cut = Self.cutScore(gA, gB); plan() }  // while the search runs
                         let mb = try await fB
                         mb.motionVector.withUnsafeBuffer { j.vB = $0 }
+                        stats()
                     } else {
                         async let fB = ses.motion(of: rb, comparedTo: ra)   // B(p) ≈ A(p + vB)
                         async let fA = ses.motion(of: ra, comparedTo: rb)   // A(p) ≈ B(p + vA)
-                        if first { j.cut = Self.cutScore(ugA, ugB); plan() }  // while the searches run
-                        let (mb, ma) = try await (fB, fA)
+                        if first { j.cut = Self.cutScore(gA, gB); plan() }  // while the searches run
+                        let mb = try await fB
                         mb.motionVector.withUnsafeBuffer { j.vB = $0 }
+                        stats()
+                        let ma = try await fA
                         ma.motionVector.withUnsafeBuffer { j.vA = $0 }
                     }
                 }
@@ -570,6 +632,7 @@ public final class MotionInterpolator: @unchecked Sendable {
                     }
                 } catch { j.error = error }
                 let tm1 = CACurrentMediaTime()
+                Self.aiMark(j.index, "vt.e", tm1)
                 if Self.trace { Self.phase.append(((tg1 - tg0) * 1000, (tm1 - tg1) * 1000)) }
                 if j.arrive() { owner.async { [self] in run(j) } }
             }
@@ -603,6 +666,8 @@ public final class MotionInterpolator: @unchecked Sendable {
         var gen: UInt64 = 0
         var keep: [CVMetalTexture] = []
         var vA: CVPixelBuffer?, vB: CVPixelBuffer?, error: Error?
+        /// Camera median and motion level of vB, measured on the motion-search task as soon as vB is in.
+        var fs: (median: SIMD2<Float>, level: Float)?
         /// Hard-cut evidence from the guides (`cutScore`): (structure change, brightness-histogram distance).
         var cut = SIMD2<Float>(0, 0)
         var outs: [CVPixelBuffer] = []
@@ -638,6 +703,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         /// The work is over: release the slot first (state is already published), then deliver.
         func finish(_ pbs: [CVPixelBuffer]?, _ e: Error?) {
+            MotionInterpolator.aiMark(index, "out")
             lock.lock(); let r = !isRetired; isRetired = true; lock.unlock()
             if r { release() }
             deliver(pbs, e)
@@ -671,7 +737,10 @@ public final class MotionInterpolator: @unchecked Sendable {
         if Self.splat { for tp in j.passes { bl.fill(buffer: tp.spA, range: 0..<tp.spA.length, value: 0); bl.fill(buffer: tp.spB, range: 0..<tp.spB.length, value: 0) } }
         if glyph { bl.fill(buffer: gBins, range: 0..<gBins.length, value: 0); bl.fill(buffer: gAny, range: 0..<16, value: 0); bl.fill(buffer: gAny, range: 4..<8, value: 0xFF) }
         if hudClear { for b in hudS { bl.fill(buffer: b, range: 0..<b.length, value: 0) }; bl.fill(buffer: hudAny, range: 0..<16, value: 0) }
-        else { bl.fill(buffer: hudAny, range: (1 - hudPar) * 4..<(2 - hudPar) * 4, value: 0) }
+        else {
+            bl.fill(buffer: hudAny, range: (1 - hudPar) * 4..<(2 - hudPar) * 4, value: 0)
+            bl.fill(buffer: hudAny, range: (3 - hudPar) * 4..<(4 - hudPar) * 4, value: 0)     // minimap panel count
+        }
         bl.endEncoding()
     }
 
@@ -706,7 +775,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             dispatch(e, psoAnchorPre, gridSize)
         }
         e.endEncoding()
-        cmd.addCompletedHandler { _ in _ = j.keep }
+        cmd.addCompletedHandler { cb in _ = j.keep; if Self.aiTrace { Self.aiMark(j.index, "pre.gpuS", cb.gpuStartTime); Self.aiMark(j.index, "pre.gpuE", cb.gpuEndTime) } }
         cmd.commit()
         return true
     }
@@ -722,6 +791,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// Second half of a pair: both motion fields are in. Encodes and commits the GPU passes.
     private func run(_ j: Job) {
         let tm1 = CACurrentMediaTime()
+        Self.aiMark(j.index, "in", j.tIn); Self.aiMark(j.index, "run", tm1)
         let prev = j.prev, cur = j.cur
         guard j.gen == generation else { return j.finish(nil, Self.err("stale pair")) }   // ended / timed out meanwhile
         guard let vBpb = j.vB else { return j.finish(nil, j.error ?? Self.err("motion")) }
@@ -771,7 +841,15 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         memset(badCount.contents(), 0, 8)                     // bad (> 0.06) and poor (fading) cells
         var bandRows = band
-        if glyph {
+        // Refiner (Motion AI): asked first, so a pair it takes leaves out what only this engine's warps read: the
+        // subtitle guard (seeds, grouped mask, warp grids) goes to the deferred fallback warp buffer and the HUD means
+        // update to a buffer committed once the pair is decided; neither feeds the selection or the grid fix.
+        let np = j.passes.count
+        let phased = np == 3 && Self.phaseSplit && !prof && gridMid4.count == 2
+        let aiPath = Self.splat && Self.grid > 1 && Self.fuse && Self.refinePasses == 0 && !Self.smooth && Self.debugView == 0
+        var aiBegun = false, aiAsked = false, glyphDefer = false, emaDefer = false
+        var aiIn: (ri: MotionRefineInputs, outs: [CVPixelBuffer])?
+        func glyphSeedPass() {
             // Subtitle guard seeds (band rows only), concurrent with the anchored search: strokes in A and B, the
             // VideoToolbox field as the local world motion.
             var blkG = SIMD2<Float>(Float(guide.width) / Float(vb.width), Float(guide.height) / Float(vb.height))
@@ -782,9 +860,55 @@ public final class MotionInterpolator: @unchecked Sendable {
             dispatch(e, pre ? psoGSeedPost : psoGSeed, Size(guide.width, Int(band.y - band.x)))
             if prof { cut("glyph") }
         }
+        // The refiner's decision and the subtitle seeds: right after the anchored search's first buffer is committed
+        // (MFG_SPLIT: the GPU starts the anchors before this CPU work), else here, before the anchors.
+        func askAI() {
+            guard !aiAsked else { return }
+            aiAsked = true
+            // Fade hysteresis: a fade pair arms the hold; the hold counts down on the pairs after it.
+            let fadeOK: Bool
+            switch Self.aiFadeMode {
+            case "ai": fadeOK = true
+            case "0": fadeOK = fadePlan == nil
+            default:
+                if fadePlan != nil { aiFadeHold = Self.aiFadeHoldN; fadeOK = false }
+                else if aiFadeHold > 0 { aiFadeHold -= 1; fadeOK = false }
+                else { fadeOK = true }
+            }
+            aiBegun = refiner?.begin(pair: j.index, device: device, width: size.width, height: size.height, phases: np,
+                                     eligible: (np == 1 || (np == 3 && gridMid4.count == 2 && gridAlt4.count == 2)) && !phased && aiPath && !prof
+                                         && ((Self.trace ? Self.fieldDump : nil) == nil || Self.refineWhileDumping) && fadeOK) ?? false
+            if aiBegun, let r = refiner {
+                // The refiner's outputs and inputs; its pack's first part (everything but the anchor candidates) in a
+                // buffer of its own now, on the GPU next to the anchored search.
+                var os: [CVPixelBuffer] = [], ys: [MTLTexture] = [], cs: [MTLTexture] = []
+                for _ in 0..<np {
+                    var o: CVPixelBuffer?
+                    if let pool = outPool { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &o) }
+                    guard let o, let yO = tex(j, o, 0, yA.pixelFormat), let cO = tex(j, o, 1, cA.pixelFormat) else { break }
+                    os.append(o); ys.append(yO); cs.append(cO)
+                }
+                if os.count == np {
+                    let reoG = Self.reorder && !prof && Self.splat && Self.fuse
+                    let ri = MotionRefineInputs(yA: yA, cA: cA, yB: yB, cB: cB, yOs: ys, cOs: cs, va: va, vb: vb, fA: fA, fB: fB, gA: ga, gB: gb,
+                                                hud: hudS[hudPar], hudOn: hudOn != 0, cells: gridSize, grid: Self.grid, guide: guide,
+                                                glyphMask: glyph && reoG ? gMask : nil, glyphAny: glyph && reoG ? (Self.aiGlyphPrev ? gAnyCache : gAny) : nil, band: band,
+                                                phases: j.passes.map(\.t))
+                    aiIn = (ri, os)
+                    if let c = queue.makeCommandBuffer(), r.encodeEarly(c, ri) {
+                        if Self.aiTrace { let ix = j.index; c.addCompletedHandler { cb in Self.aiMark(ix, "pk1.gpuS", cb.gpuStartTime); Self.aiMark(ix, "pk1.gpuE", cb.gpuEndTime) } }
+                        c.commit()
+                    }
+                } else { r.cancel(made: false); aiBegun = false }
+            }
+            glyphDefer = glyph && aiBegun && Self.reorder; emaDefer = aiBegun && Self.reorder && Self.hud
+            if glyph && !glyphDefer { glyphSeedPass() }
+        }
+        let askLater = Self.splat && Self.splitCommit && !prof
+        if !askLater { askAI() }
         if Self.trace { Self.lastField = Size(vb.width, vb.height) }
         var blk = SIMD2<Float>(Float(guide.width) / Float(vb.width), Float(guide.height) / Float(vb.height))   // guide px per vector cell
-        let fs = Self.fieldStats(vBpb, &medX, &medY)
+        let fs = j.fs ?? Self.fieldStats(vBpb, &medX, &medY)
         var glob = fs.median
         // Bench (MFG_FIELDDUMP): guides and raw VideoToolbox fields now (CPU), GPU fields copied out in the encoding
         // order (each made frame's midpoint grid right after its selection, before a later phase reuses the scratch)
@@ -816,6 +940,18 @@ public final class MotionInterpolator: @unchecked Sendable {
             guard dumpDir != nil else { return }
             if dumpBufs.isEmpty && Self.splat { dumpCopy(fA, "fA"); dumpCopy(fB, "fB") }
             dumpCopy(s, tp.t == 0.5 ? "mid" : String(format: "mid%03d", Int((tp.t * 100).rounded())))
+            // Round 12: the static-HUD cell state the selection just wrote (float2 per grid cell, .y > 0.5 = masked).
+            if tp.t == 0.5 && Self.hud, let dir = dumpDir {
+                let n = gridSize.width * gridSize.height * 8
+                guard let b = device.makeBuffer(length: n, options: .storageModeShared) else { return }
+                e.endEncoding()
+                if let bl = cmd.makeBlitCommandEncoder() {
+                    bl.copy(from: hudS[1 - hudPar], sourceOffset: 0, to: b, destinationOffset: 0, size: n)
+                    bl.endEncoding()
+                    dumpBufs.append((String(format: "%@/%05d-hud-%dx%d.f2", dir, j.index, gridSize.width, gridSize.height), b))
+                }
+                e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent)!
+            }
         }
         // A still camera makes the whole scene "static": the HUD evidence holds until the picture moves again.
         if hudOn != 0 && fs.level < 1.5 { hudOn |= 8 }
@@ -844,7 +980,10 @@ public final class MotionInterpolator: @unchecked Sendable {
             if Self.splitCommit && !prof {
                 let c0 = cmd
                 guard nextBuffer() else { return j.finish(nil, Self.err("command buffer")) }
+                Self.aiMark(j.index, "early.commit")
+                if Self.aiTrace { let ix = j.index; c0.addCompletedHandler { cb in Self.aiMark(ix, "anch.gpuS", cb.gpuStartTime); Self.aiMark(ix, "anch.gpuE", cb.gpuEndTime) } }
                 c0.commit(); early = c0
+                askAI()
             }
             for k in 0..<n {
                 cut(k == 0 ? "anchor0" : "anchorP")
@@ -859,6 +998,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             cut(n == 0 ? "anchor0" : "anchorP")
             splatSides = sides.map { ($0.F, $0.sgn) }
         }
+        askAI()
         var fb = Self.fallback
         func splatPass(_ tp: TPass) {
             for sd in splatSides {
@@ -887,7 +1027,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             cut("splat")
         }
         /// Selection (and grid fix) of one made frame into the grid scratch gm / gx; returns the field the warp reads.
-        func selectPass(_ tp: TPass, _ gm: MTLTexture, _ gx: MTLTexture, after: (() -> Void)? = nil) -> MTLTexture {
+        func selectPass(_ tp: TPass, _ gm: MTLTexture, _ gx: MTLTexture, alt: MTLTexture? = nil, after: (() -> Void)? = nil) -> MTLTexture {
             let selSize = Self.splat ? gridSize : guide
             var selOut = Self.splat && Self.grid > 1 ? gm : midTex
             e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(vb, index: 2); e.setTexture(va, index: 3)
@@ -903,7 +1043,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             e.setBuffer(hudS[hudPar], offset: 0, index: 8); e.setBuffer(hudS[1 - hudPar], offset: 0, index: 9); e.setBytes(&hudOn, length: 4, index: 10)
             e.setBuffer(emaBuf, offset: 0, index: 11)
             e.setBuffer(hudAny, offset: hudPar * 4, index: 12); e.setBuffer(hudAny, offset: (1 - hudPar) * 4, index: 13)
-            e.setTexture(gridAlt, index: 7)
+            e.setTexture(alt ?? gridAlt, index: 7)
             dispatch(e, tp.select, selSize)
             if selOut === gm && ((Self.p2 & 64) != 0 || (Self.p3 & 8) != 0) {
                 cut("select")
@@ -918,6 +1058,12 @@ public final class MotionInterpolator: @unchecked Sendable {
             } else if let after { barrier(); after() }
             return selOut
         }
+        /// Previous-mask mode: the glyph found flag into the CPU-visible copy the next pair's hold reads (own blit).
+        func cacheGlyphFlag(_ c: MTLCommandBuffer) {
+            guard let b = c.makeBlitCommandEncoder() else { return }
+            b.copy(from: gAny, sourceOffset: 0, to: gAnyCache, destinationOffset: 0, size: 16)
+            b.endEncoding()
+        }
         func gfinalPass() {                              // grouped, grown glyph mask (seeds written long before)
             e.setTexture(yA, index: 0); e.setTexture(yB, index: 1); e.setTexture(gSeed, index: 2); e.setTexture(gMask, index: 3)
             e.setBuffer(gBins, offset: 0, index: 0); e.setBytes(&bandRows, length: 8, index: 1); e.setBuffer(gAny, offset: 0, index: 2)
@@ -926,7 +1072,6 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         // The warp's row split: rows that cannot reach the subtitle band run the plain kernel. With MFG_REACH the
         // whole frame goes through the indirect grids (the reach is only known on the GPU).
-        let np = j.passes.count
         let wsplit = glyph ? (Self.measReach ? 0 : max(0, min(guide.height, Int(band.x) - 48))) : guide.height
         var argsDone = false
         func gargsPass() {
@@ -945,7 +1090,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             e.setTexture(gbRaw, index: 0); e.setBuffer(emaBuf, offset: 0, index: 0); e.setBytes(&rate, length: 4, index: 1)
             dispatch(e, psoEma, guide)
         }
-        func warpPass(_ pi: Int, _ tp: TPass, _ selOut: MTLTexture) {
+        func warpPass(_ pi: Int, _ tp: TPass, _ selOut: MTLTexture, alt: MTLTexture? = nil) {
         let yO = j.yOs[pi], cO = j.cOs[pi]
         let fused = Self.fuse && selOut !== midTex && Self.refinePasses == 0 && !Self.smooth && Self.debugView == 0
         if fused {
@@ -954,7 +1099,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             e.setTexture(yA, index: 3); e.setTexture(yB, index: 4); e.setTexture(yO, index: 5)
             e.setTexture(cA, index: 6); e.setTexture(cB, index: 7); e.setTexture(cO, index: 8)
             e.setBytes(&G, length: 4, index: 0); e.setBytes(&fb, length: 8, index: 1)
-            e.setTexture(gMask, index: 9); e.setTexture(gridAlt, index: 11)
+            e.setTexture(gMask, index: 9); e.setTexture(alt ?? gridAlt, index: 11)
             var bandUse = glyph ? band : SIMD2<Int32>(0, 0)
             e.setBytes(&bandUse, length: 8, index: 2)
             var rt = Self.rtMode
@@ -1055,19 +1200,61 @@ public final class MotionInterpolator: @unchecked Sendable {
         // with MFG_PHASE one command buffer per phase, t = 0.25 first: the midpoint's selection runs first (its bad /
         // poor counts decide a cut or a rejected pair before any phase is shown), then 0.25 is selected and warped
         // and delivered while 0.5 and 0.75 are still on the GPU.
-        let phased = np == 3 && Self.phaseSplit && !prof && gridMid4.count == 2
         var segs: [MTLCommandBuffer] = [], segPhases: [[Int]] = []
         // MFG_REORDER: gfinal next to the splat, gargs and the means update next to the grid fix (no extra barriers).
         let reo = Self.reorder && !prof && Self.splat && Self.fuse
         var emaDone = false
-        if reo && glyph { gfinalPass() }
+        if reo && glyph && !glyphDefer { gfinalPass() }
         func afterSel(_ last: Bool) -> (() -> Void)? {
             guard reo else { return nil }
             return {
-                if glyph && !argsDone { gargsPass(); argsDone = true }
-                if last && Self.hud { emaPass(); emaDone = true }
+                if glyph && !argsDone && !glyphDefer { gargsPass(); argsDone = true }
+                if last && Self.hud && !emaDefer { emaPass(); emaDone = true }
             }
         }
+        // Refiner (Motion AI; 60 FPS and fused 4x pairs, no fade guard, not profiling or dumping): its pack right after
+        // the first splat, when the fields are final, in a command buffer of its own committed at once; its ANE
+        // prediction then runs while this engine's selections and grid fixes are on the GPU. After each grid fix the
+        // refiner copies this engine's midpoint grid (`encodeMid`, its own encoder), and this engine's warps go to a
+        // deferred buffer (`deferred`) that is only committed when the refiner's frames do not come (late, failed):
+        // this engine's frames stay the per-pair fallback without costing GPU time on the pairs the refiner covers.
+        var refining: MotionPairRefiner?, refOuts: [CVPixelBuffer] = []
+        /// The refiner gave the pair up before its pack went out: the deferred work runs inline after all (the
+        /// subtitle guard's inputs are untouched; its mask is read by the warp only).
+        func undefer() {
+            if glyphDefer { barrier(); glyphSeedPass(); barrier(); gfinalPass() }
+            glyphDefer = false; emaDefer = false
+        }
+        func refinerPass() -> Bool {
+            guard aiBegun, let r = refiner, let (ri, os) = aiIn else { return true }
+            // The pack (its anchor part, or all of it) in its own encoder at the end of this buffer (committed at once,
+            // the ANE starts when it retires).
+            e.endEncoding()
+            if Self.aiPackOwn {
+                // Profile (MFG_AI_PACKOWN): the anchors' propagation committed alone, the pack in a buffer of its own.
+                if Self.aiTrace { let ix = j.index; cmd.addCompletedHandler { cb in Self.aiMark(ix, "prop.gpuS", cb.gpuStartTime); Self.aiMark(ix, "prop.gpuE", cb.gpuEndTime) } }
+                cmd.commit()
+                if Self.aiPackWait { cmd.waitUntilCompleted() }
+                guard let c = queue.makeCommandBuffer() else { r.cancel(made: false); return false }
+                cmd = c
+            }
+            guard r.encode(cmd, ri) else {
+                guard let ne = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { return false }
+                e = ne; undefer(); return true
+            }
+            let c0 = cmd
+            guard let c = queue.makeCommandBuffer(), let ne = c.makeComputeCommandEncoder(dispatchType: .concurrent) else { r.cancel(made: false); return false }
+            cmd = c; e = ne
+            r.attach(c0, pair: j.index)
+            Self.aiMark(j.index, "pack.commit")
+            if Self.aiTrace { let ix = j.index; c0.addCompletedHandler { cb in Self.aiMark(ix, "pack.gpuS", cb.gpuStartTime); Self.aiMark(ix, "pack.gpuE", cb.gpuEndTime) } }
+            c0.commit()
+            if Self.aiPackWait { c0.waitUntilCompleted() }
+            refining = r; refOuts = os
+            return true
+        }
+        var deferred: [(pi: Int, tp: TPass, s: MTLTexture, alt: MTLTexture?)] = [], deferredWarp: MTLCommandBuffer?
+        var midLater: [(pi: Int, s: MTLTexture)] = []
         if Self.splat && np == 3 && Self.splat3, let k3 = psoSplat3 { splat3Pass(j.passes, k3) }
         let splatEach = Self.splat && !(np == 3 && Self.splat3 && psoSplat3 != nil)
         if phased {
@@ -1090,12 +1277,44 @@ public final class MotionInterpolator: @unchecked Sendable {
         } else {
             for (pi, tp) in j.passes.enumerated() {
                 if pi > 0 { barrier() }
+                // The refiner's pack first: it reads the fields, not the splat, so the first splat (next buffer) can
+                // overlap it on the GPU and the ANE starts one splat earlier.
+                if pi == 0 && refiner != nil { guard refinerPass() else { return j.finish(nil, Self.err("command buffer")) } }
                 if splatEach { splatPass(tp) }
-                let s = selectPass(tp, gridMid, gridFix, after: afterSel(pi == np - 1))
+                // With the refiner at 4x each phase keeps its own grid scratch until the deferred warps (t = 0.5 the
+                // engine's own, as MFG_PHASE does).
+                let own = refining != nil && np == 3 && pi != 1
+                let gs = own ? (gridMid4[pi / 2], gridFix4[pi / 2], gridAlt4[pi / 2]) : (gridMid, gridFix, gridAlt)
+                let s = selectPass(tp, gs.0, gs.1, alt: gs.2, after: afterSel(pi == np - 1))
                 if glyph && pi == 0 && !reo { gfinalPass() }
                 dumpSel(tp, s)
-                warpPass(pi, tp, s); fadeMixPass(pi, tp)
+                if let r = refining, Self.aiPrepSplit && np == 1 {
+                    midLater.append((pi, s))
+                    deferred.append((pi, tp, s, gs.2))
+                } else if let r = refining {
+                    e.endEncoding()
+                    r.encodeMid(cmd, phase: pi, mid: s, last: pi == np - 1)
+                    guard let ne = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { r.cancel(made: false); return j.finish(nil, Self.err("encoder")) }
+                    e = ne
+                    deferred.append((pi, tp, s, gs.2))
+                } else {
+                    warpPass(pi, tp, s); fadeMixPass(pi, tp)
+                }
             }
+        }
+        var emaLater: MTLCommandBuffer?
+        if emaDefer && refining != nil && !emaDone {
+            // The HUD means update of a pair the refiner took: its own buffer, committed when the pair is decided
+            // (before the slot is released, so the next pair's selection reads it).
+            let main = cmd, me = e
+            guard let c = queue.makeCommandBuffer(), let ce = c.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                refining?.cancel(made: false); return j.finish(nil, Self.err("command buffer"))
+            }
+            cmd = c; e = ce
+            emaPass()
+            e.endEncoding()
+            cmd = main; e = me
+            emaLater = c; emaDone = true
         }
         if Self.hud && !emaDone {
             barrier()
@@ -1104,7 +1323,60 @@ public final class MotionInterpolator: @unchecked Sendable {
         hudClear = false
         if prof { cut("warp") }
         e.endEncoding()
+        // Previous-mask mode: a mask made in this pair's own buffers hands its found flag to the next pair's hold.
+        if Self.aiGlyphPrev && glyph && !glyphDefer { cacheGlyphFlag(cmd) }
         segs.append(cmd); segPhases.append(phased ? [2] : Array(0..<np))
+        var prepBuf: MTLCommandBuffer?
+        if let r = refining, !midLater.isEmpty, let c = queue.makeCommandBuffer() {
+            // MFG_AI_PREPSPLIT (profile): the refiner's grid copy and lists in a buffer of their own after the selections.
+            for m in midLater { r.encodeMid(c, phase: m.pi, mid: m.s, last: m.pi == np - 1) }
+            if Self.aiTrace { let ix = j.index; c.addCompletedHandler { cb in Self.aiMark(ix, "prep.gpuS", cb.gpuStartTime); Self.aiMark(ix, "prep.gpuE", cb.gpuEndTime) } }
+            prepBuf = c
+        }
+        var glyphBuf: MTLCommandBuffer?, glyphLater: MTLCommandBuffer?
+        if glyphDefer, refining != nil, Self.aiGlyphPrev, let g = queue.makeCommandBuffer(), let ge = g.makeComputeCommandEncoder(dispatchType: .concurrent) {
+            // Previous-mask mode: this pair's mask for the next pair's hold, committed once this pair's AI frames are
+            // out (a fallback makes it in the deferred buffer instead).
+            let main = cmd
+            cmd = g; e = ge
+            glyphSeedPass(); barrier(); gfinalPass()
+            e.endEncoding()
+            cacheGlyphFlag(g)
+            cmd = main
+            if Self.aiTrace { let ix = j.index; g.addCompletedHandler { cb in Self.aiMark(ix, "glyph.gpuS", cb.gpuStartTime); Self.aiMark(ix, "glyph.gpuE", cb.gpuEndTime) } }
+            glyphLater = g
+        } else if glyphDefer, let r = refining, Self.aiGlyphHold {
+            // Subtitle guard of a refined pair: seeds and grouped mask in a buffer of their own after the selections
+            // (the GPU does it while the ANE predicts), signalled for the refiner's hold pass.
+            let main = cmd
+            guard let g = queue.makeCommandBuffer(), let ge = g.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                r.cancel(made: false); return j.finish(nil, Self.err("command buffer"))
+            }
+            cmd = g; e = ge
+            glyphSeedPass(); barrier(); gfinalPass()
+            e.endEncoding()
+            cmd = main
+            r.encodeGlyph(g)
+            if Self.aiTrace { let ix = j.index; g.addCompletedHandler { cb in Self.aiMark(ix, "glyph.gpuS", cb.gpuStartTime); Self.aiMark(ix, "glyph.gpuE", cb.gpuEndTime) } }
+            glyphBuf = g; glyphDefer = false
+        }
+        if !deferred.isEmpty {
+            // This engine's warps of a refined pair: encoded now (their inputs stay untouched until the pair retires),
+            // committed only if the refiner's frames do not come.
+            let main = cmd
+            Self.aiMark(j.index, "w.enc0")
+            defer { Self.aiMark(j.index, "w.enc1") }
+            guard let w = queue.makeCommandBuffer(), let we = w.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+                refining?.cancel(made: false); return j.finish(nil, Self.err("command buffer"))
+            }
+            cmd = w; e = we
+            if glyphDefer { glyphSeedPass(); barrier(); gfinalPass(); barrier() }
+            for d in deferred { warpPass(d.pi, d.tp, d.s, alt: d.alt); fadeMixPass(d.pi, d.tp) }
+            e.endEncoding()
+            if Self.aiGlyphPrev && glyphDefer { cacheGlyphFlag(w) }
+            cmd = main
+            deferredWarp = w
+        }
         let total = Float(Self.splat ? gridSize.width * gridSize.height : guide.width * guide.height), counter = badCount
         let tc = CACurrentMediaTime()
         if Self.trace { Self.stageMs["cpu.post", default: []].append((tc - tm1) * 1000) }
@@ -1116,6 +1388,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         for (k, seg) in segs.enumerated() {
             let last = k == segs.count - 1, phases = segPhases[k]
             seg.addCompletedHandler { [self] cb in
+                if Self.aiTrace { Self.aiMark(j.index, "main\(k).gpuS", cb.gpuStartTime); Self.aiMark(j.index, "main\(k).gpuE", cb.gpuEndTime); Self.aiMark(j.index, "main\(k).cb") }
                 steps.wait(k)
                 defer { steps.done(k) }
                 _ = j.keep
@@ -1131,7 +1404,8 @@ public final class MotionInterpolator: @unchecked Sendable {
                 }
                 let outcome = j.outcome
                 if j.failed == nil && !(Self.rejectSkips && outcome == .rejected) {
-                    for p in phases {
+                    // A refined pair's made frames are only written later (refiner or deferred warp): nothing per phase.
+                    for p in phases where !(deferredWarp != nil && outcome == .made) {
                         let o = j.outs[p]
                         // A hard cut (or nothing reliable to interpolate): every made frame of the pair is a clean copy of A.
                         if outcome != .made && !Self.copyPlanes(from: prev, to: o) { j.failed = Self.err("copy"); break }
@@ -1141,6 +1415,8 @@ public final class MotionInterpolator: @unchecked Sendable {
                     }
                 }
                 guard last else { return }
+                let refinePath = j.failed == nil && outcome == .made && refining != nil && !refOuts.isEmpty
+                if !refinePath { emaLater?.commit() }
                 if let dir = dumpDir {
                     for d in dumpBufs { try? Data(bytes: d.buf.contents(), count: d.buf.length).write(to: URL(fileURLWithPath: d.path)) }
                     Self.dumpIndex(dir, String(format: "%d,%@,%.4f,%.4f,%d,%d,%d,%d,%d,%d\n", j.index, j.failed == nil ? "\(outcome)" : "failed",
@@ -1154,21 +1430,53 @@ public final class MotionInterpolator: @unchecked Sendable {
                 if let err = j.failed {
                     owner.async { [self] in hasPrev = false }
                     lastOutcome = outcome
+                    refining?.cancel(made: true)
                     return j.finish(nil, err)
                 }
                 if outcome != .made {
                     // The next pair starts without the temporal seeds of this one.
                     owner.async { [self] in hasPrev = false }
-                    if Self.rejectSkips && outcome == .rejected { lastOutcome = outcome; return j.finish(nil, nil) }
+                    refining?.cancel(made: false)
+                    if Self.rejectSkips && outcome == .rejected { lastOutcome = outcome; lastRefined = false; return j.finish(nil, nil) }
                 }
                 lastOutcome = outcome
                 lastPairWasCut = outcome == .cut
                 lastPairFaded = fadeWhole && outcome == .made
                 if lastPairFaded { owner.async { [self] in hasPrev = false } }   // the fields of a fade seed nothing
+                if outcome == .made, let r = refining, !refOuts.isEmpty {
+                    let outs = j.outs, ros = refOuts, w = deferredWarp
+                    Self.aiMark(j.index, "decided")
+                    r.refine(pair: j.index) { [self] used in
+                        Self.aiMark(j.index, used ? "ai.out" : "fallback")
+                        emaLater?.commit()
+                        if used {
+                            glyphLater?.commit()
+                            for ro in ros { CVBufferPropagateAttachments(cur, ro) }
+                            lastRefined = true
+                            return j.finish(ros, nil)
+                        }
+                        lastRefined = false
+                        guard let w else { return j.finish(outs, nil) }
+                        // Fallback: this engine's own warps, now.
+                        w.addCompletedHandler { [self] cb in
+                            _ = j.keep
+                            if Self.aiTrace { Self.aiMark(j.index, "w.gpuS", cb.gpuStartTime); Self.aiMark(j.index, "w.gpuE", cb.gpuEndTime) }
+                            if let err = cb.error { owner.async { [self] in hasPrev = false }; return j.finish(nil, err) }
+                            for o in outs { CVBufferPropagateAttachments(cur, o) }
+                            j.finish(outs, nil)
+                        }
+                        w.commit()
+                    }
+                    return
+                }
+                lastRefined = false
                 j.finish(j.outs, nil)
             }
         }
+        Self.aiMark(j.index, "commit")
         for s in segs { s.commit() }
+        glyphBuf?.commit()
+        prepBuf?.commit()
     }
 
     // MARK: helpers
@@ -1249,6 +1557,8 @@ public final class MotionInterpolator: @unchecked Sendable {
         return (SIMD2(xs[xs.count / 2], ys[ys.count / 2]), level)
     }
     private var medX: [Float] = [], medY: [Float] = []
+    /// Motion AI fade hysteresis: pairs left on this engine after the last fade pair (owner queue).
+    private var aiFadeHold = 0
 
     /// Largest |vertical component| of a VideoToolbox field (guide px), every cell (MFG_REACH).
     static func maxAbsY(_ pb: CVPixelBuffer) -> Float {
@@ -1521,7 +1831,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// each), and the share of grid cells whose best match is poor (cost over 0.04: they fade toward the plain blend,
     /// the ghost). All three: a fade or a flash changes the histogram but still matches; fast motion matches poorly
     /// but keeps its histogram and texture. Measured: two map-to-menu cuts in a 10 000-frame session pass, none of
-    /// the 300 the game benchmark pairs comes near (max 0.62 / 0.39).
+    /// the 300 Clip A benchmark pairs comes near (max 0.62 / 0.39).
     nonisolated(unsafe) static var cutOn = ProcessInfo.processInfo.environment["MFG_CUT"] != "0"
     nonisolated(unsafe) static var cutStruct = Float(ProcessInfo.processInfo.environment["MFG_CUTS"] ?? "") ?? 0.45
     nonisolated(unsafe) static var cutHist = Float(ProcessInfo.processInfo.environment["MFG_CUTH"] ?? "") ?? 0.45
@@ -1670,6 +1980,12 @@ public final class MotionInterpolator: @unchecked Sendable {
     constant bool kX55 [[function_constant(55)]];
     constant bool kX56 [[function_constant(56)]];
     constant float kXF57 [[function_constant(57)]];
+    constant bool kPanel [[function_constant(59)]];
+    // Minimap panel box, in guide-size fractions.
+    inline bool inPanel(float2 m, float2 gsz) {
+        float2 f = m / gsz;
+        return f.x >= 30.0 / 1920.0 && f.x <= 450.0 / 1920.0 && f.y >= 820.0 / 1080.0 && f.y <= 1050.0 / 1080.0;
+    }
     constant bool kReach [[function_constant(58)]];         // v0.8: measured subtitle-guard reach (MFG_REACH)
     #define TA (kT)
     #define TB (1.0 - kT)
@@ -1991,9 +2307,11 @@ public final class MotionInterpolator: @unchecked Sendable {
                 hn.x = clamp(h.x + (st ? 1.0 / 16.0 : -0.25), 0.0, 1.0);
                 hn.y = hn.x >= 0.75 ? 1.0 : (hn.x < 0.35 ? 0.0 : h.y);
             }
+            const bool box = kPanel && inPanel(m, float2(ga.get_width(), ga.get_height()));
+            if (kPairWork && box && hn.y > 0.5) atomic_fetch_add_explicit(hudAnyN + 2, 1u, memory_order_relaxed);
             if (kPairWork) hudN[hi] = hn;
             if (kPairWork && kHudSkip && hn.y > 0.5) atomic_store_explicit(hudAnyN, 1u, memory_order_relaxed);
-            if (h.y > 0.5 && !(preBest < 0.03 && zc > preBest + 0.03)) {
+            if ((box && hudAnyP[2] >= 6u) || (h.y > 0.5 && !(preBest < 0.03 && zc > preBest + 0.03))) {
                 masked = true; best = float2(0); bestCost = zc;
             }
         }
@@ -2067,8 +2385,9 @@ public final class MotionInterpolator: @unchecked Sendable {
         float c0 = float(c.z);
         int2 gs = hi + 1;
         const bool hudX = hudOn != 0 && (!kHudSkip || hudAnyP[0] != 0);
-        bool masked = hudX && hudP[id.y * uint(gs.x) + id.x].y > 0.5;
         float2 m = (float2(id) + 0.5) * G, own = float2(c.xy);
+        bool masked = (hudX && hudP[id.y * uint(gs.x) + id.x].y > 0.5)
+                   || (kPanel && hudOn != 0 && hudAnyP[2] >= 6u && inPanel(m, float2(ga.get_width(), ga.get_height())));
         if ((kP3 & P3_SHADOW) && !masked && c.w == 0 && c0 >= kShE) {
             // The locally supported road vector: the neighbours' vector that most of the 8 share (within 1 px), at
             // least 3 of them, moving, and distinct from the incumbent.
@@ -3143,4 +3462,317 @@ public final class MotionInterpolator: @unchecked Sendable {
     }
 
     """
+}
+
+
+// MARK: bench only: the anchored search alone (ANE gate)
+
+@available(macOS 26.0, iOS 26.0, *)
+extension MotionInterpolator {
+    /// Bench only (`--ane-gate`, Round 8): v0.8's anchored search with none of the engine's other pair work, so a
+    /// standalone AI chain can feed slot 5 of the real pack with the production fields. Same kernels, function
+    /// constants, parameters, threadgroups, MFG_PRE split and temporal seeds (fAs / fBs ping-pong, `hasPrev`) as
+    /// `encodePre` + `run`; the engine's guides, motion session and pairs are not used. Never called live, and an
+    /// instance used for this must not also run `interpolate` (both drive the same seed parity).
+    /// Before the motion search: the zero-vector and temporal-seed scores of both sides (nil when the configuration
+    /// runs the whole kernel after the search, as `run` then does). Committed by the caller.
+    /// `into`: encode into the caller's command buffer (its queue orders it before the post part; R8 anchor fusion)
+    /// instead of a new one on this engine's queue. Same encoding either way.
+    func benchAnchorsPre(ga: MTLTexture, gb: MTLTexture, into: MTLCommandBuffer? = nil) -> MTLCommandBuffer? {
+        guard Self.preVT && !Self.profile && Self.splat && Self.grid > 1, let cmd = into ?? queue.makeCommandBuffer(),
+              let e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { return nil }
+        let po = 1 - par
+        let G = Float(Self.grid)
+        let sides: [(S: MTLTexture, D: MTLTexture, ps: MTLTexture, po: MTLTexture, k: Int)] =
+            [(ga, gb, fAs[po], fBs[po], 0), (gb, ga, fBs[po], fAs[po], 1)].filter { !(Self.oneSide && $0.k == 0) }
+        for sd in sides {
+            var ap = AnchorParams(blk: SIMD2(16, 16), glob: .zero, lam: Self.lambda, step: 0, g: G)
+            ap.temporal = hasPrev && Self.temporalSeed ? 1 : 0
+            e.setTexture(sd.S, index: 0); e.setTexture(sd.D, index: 1); e.setTexture(sd.S, index: 2); e.setTexture(sd.S, index: 3)
+            e.setTexture(fTmp, index: 4); e.setTexture(sd.ps, index: 5); e.setTexture(sd.po, index: 6)
+            e.setBytes(&ap, length: MemoryLayout<AnchorParams>.stride, index: 0); e.setBuffer(aPre[sd.k], offset: 0, index: 1)
+            let t = tg[ObjectIdentifier(psoAnchorPre)] ?? MTLSize(width: 16, height: 16, depth: 1)
+            e.setThreadgroupMemoryLength((t.width * t.height * 22 * 4 + 15) / 16 * 16, index: 0)
+            dispatch(e, psoAnchorPre, gridSize)
+        }
+        e.endEncoding()
+        return cmd
+    }
+
+    /// After the motion search (guide textures, VideoToolbox fields rg16Float guide px, vB's buffer for the camera
+    /// median): the anchored search of both sides plus the propagation passes into `cmd`, as `run` encodes them
+    /// (`pre`: `benchAnchorsPre` ran for this pair). Returns this pair's fields A -> B, B -> A (rgba16Float on the
+    /// selection grid, guide px) and moves the seed parity on, as `run` does at its commit.
+    /// `glob`: the camera median `fieldStats(vB).median`, when the caller already has it (computed off the critical
+    /// path, R8 anchor fusion); nil computes it here as before.
+    func benchAnchors(_ cmd: MTLCommandBuffer, ga: MTLTexture, gb: MTLTexture, va: MTLTexture, vb: MTLTexture, vB: CVPixelBuffer,
+                      pre: Bool, glob given: SIMD2<Float>? = nil) -> (fA: MTLTexture, fB: MTLTexture)? {
+        guard Self.splat, let e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { return nil }
+        let blk = SIMD2<Float>(Float(guide.width) / Float(vb.width), Float(guide.height) / Float(vb.height))
+        let glob = given ?? Self.fieldStats(vB, &medX, &medY).median
+        let G = Float(Self.grid), lam = Self.lambda
+        let n = Self.anchorPasses
+        let sides: [(S: MTLTexture, D: MTLTexture, vs: MTLTexture, vd: MTLTexture, F: MTLTexture, T: MTLTexture, g: SIMD2<Float>, sgn: Float)] =
+            [(ga, gb, va, vb, fA, fTmp, -glob, -1), (gb, ga, vb, va, fB, fTmpB, glob, 1)].filter { !(Self.oneSide && $0.sgn < 0) }
+        for sd in sides {
+            var ap = AnchorParams(blk: blk, glob: sd.g, lam: lam, step: 0, g: G)
+            ap.temporal = hasPrev && Self.temporalSeed ? 1 : 0
+            let po = 1 - par
+            e.setTexture(sd.sgn < 0 ? fAs[po] : fBs[po], index: 5); e.setTexture(sd.sgn < 0 ? fBs[po] : fAs[po], index: 6)
+            e.setTexture(sd.S, index: 0); e.setTexture(sd.D, index: 1); e.setTexture(sd.vs, index: 2); e.setTexture(sd.vd, index: 3)
+            e.setTexture(n % 2 == 1 ? sd.T : sd.F, index: 4)
+            e.setBytes(&ap, length: MemoryLayout<AnchorParams>.stride, index: 0); e.setBuffer(aPre[sd.sgn < 0 ? 0 : 1], offset: 0, index: 1)
+            let t = tg[ObjectIdentifier(psoAnchor)] ?? MTLSize(width: 16, height: 16, depth: 1)
+            e.setThreadgroupMemoryLength((t.width * t.height * 22 * 4 + 15) / 16 * 16, index: 0)
+            dispatch(e, pre ? psoAnchorPost : psoAnchor, gridSize)
+        }
+        for k in 0..<n {
+            e.memoryBarrier(scope: [.textures, .buffers])
+            for sd in sides {
+                var ap = AnchorParams(blk: blk, glob: sd.g, lam: lam, step: Self.propSteps[k % Self.propSteps.count], g: G)
+                let src = (n - k) % 2 == 1 ? sd.T : sd.F, dst = src === sd.T ? sd.F : sd.T
+                e.setTexture(sd.S, index: 0); e.setTexture(sd.D, index: 1); e.setTexture(src, index: 2); e.setTexture(dst, index: 3)
+                e.setBytes(&ap, length: MemoryLayout<AnchorParams>.stride, index: 0)
+                dispatch(e, psoAnchorProp, gridSize)
+            }
+        }
+        e.endEncoding()
+        let out = (fA, fB)
+        par = 1 - par; hasPrev = true
+        return out
+    }
+    /// Selection grid of the anchored fields (cells) and its cell size in guide px.
+    var benchAnchorGrid: (cells: Size, grid: Int) { (gridSize, Self.grid) }
+
+    /// Bench only (`--ane-gate --v08geom`, Round 11): v0.8's pair work after the anchored search up to and including
+    /// the grid fix, for every made frame, and none of its warp or blend: the splat buffer clears, the static-HUD
+    /// state, the splat of both fields, the selection, the grid fix and the long-term means update, encoded as `run`
+    /// encodes them (same kernels, function constants, bindings, barriers and MFG_REORDER placement; t = 0.5 alone, or
+    /// t = 0.25, 0.5, 0.75 with the 4x passes, each phase in its own grid scratch as MFG_PHASE does). Not run: the fade
+    /// guard (its normalized guide), the subtitle guard (seeds and mask; only the warp reads them), the warp, the fade
+    /// mix, the cut / reject decision (`badCount` is written but not read). `fields`: this pair's `benchAnchors`
+    /// result; `glob` / `level`: `fieldStats(vB)`. Returns each phase's midpoint grid (rgba16Float on the selection
+    /// grid, the dumped `mid`: .xy = d guide px, .z cost, .w side), valid once `cmd` retired. Never called live; an
+    /// instance used for this runs `benchAnchors` too and never `interpolate`.
+    /// `profile`: each stage in its own command buffer on this engine's queue, waited, GPU ms into `stageMs`
+    /// ("r11.fills", "r11.splat", "r11.select", "r11.gridfix"); `cmd` is then only used for the fills.
+    /// `parallel` (4x): the three phases' splats, then selections, then grid fixes run side by side (one barrier per
+    /// stage instead of per phase). Same output: only the t = 0.5 pass does pair work (kPairWork: HUD state, counts),
+    /// the others read nothing a sibling phase writes, and the means update still follows every selection.
+    func benchMidpoint(_ cmd: MTLCommandBuffer, ga: MTLTexture, gb: MTLTexture, va: MTLTexture, vb: MTLTexture,
+                       fields: (fA: MTLTexture, fB: MTLTexture), glob given: SIMD2<Float>, level: Float, phases: Int,
+                       profile: Bool = false, parallel: Bool = false) -> [MTLTexture]? {
+        guard Self.splat, Self.grid > 1, Self.fuse, Self.refinePasses == 0, !Self.smooth, Self.debugView == 0 else { return nil }
+        let passes: [TPass], grids: [(gm: MTLTexture, gx: MTLTexture)]
+        if phases == 3 {
+            guard let p4 = pass4, gridMid4.count == 2 else { return nil }
+            passes = p4; grids = [(gridMid4[0], gridFix4[0]), (gridMid, gridFix), (gridMid4[1], gridFix4[1])]
+        } else if phases == 1 {
+            passes = pass1; grids = [(gridMid, gridFix)]
+        } else { return nil }
+        let (fA, fB) = fields
+        // Fills (encodeFills without the subtitle bins: the subtitle guard is not run).
+        guard let bl = cmd.makeBlitCommandEncoder() else { return nil }
+        for tp in passes { bl.fill(buffer: tp.spA, range: 0..<tp.spA.length, value: 0); bl.fill(buffer: tp.spB, range: 0..<tp.spB.length, value: 0) }
+        if hudClear { for b in hudS { bl.fill(buffer: b, range: 0..<b.length, value: 0) }; bl.fill(buffer: hudAny, range: 0..<16, value: 0) }
+        else {
+            bl.fill(buffer: hudAny, range: (1 - hudPar) * 4..<(2 - hudPar) * 4, value: 0)
+            bl.fill(buffer: hudAny, range: (3 - hudPar) * 4..<(4 - hudPar) * 4, value: 0)
+        }
+        bl.endEncoding()
+        var cmd = cmd
+        if profile {
+            cmd.commit(); cmd.waitUntilCompleted()
+            Self.stageMs["r11.fills", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
+            guard let c = queue.makeCommandBuffer() else { return nil }
+            cmd = c
+        }
+        var hudOn: Int32 = Self.hud ? 1 : 0
+        if hudClear { hudPairs = 0 }
+        hudPairs += 1
+        if hudOn != 0 && hudPairs < 48 { hudOn |= 4 }
+        if hudOn != 0 && level < 1.5 { hudOn |= 8 }
+        memset(badCount.contents(), 0, 8)
+        guard var e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { return nil }
+        func barrier() { e.memoryBarrier(scope: [.textures, .buffers]) }
+        func cut(_ name: String) {
+            guard profile else { return barrier() }
+            e.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+            Self.stageMs[name, default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
+            cmd = queue.makeCommandBuffer()!; e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent)!
+        }
+        var glob = given, blk = SIMD2<Float>(Float(guide.width) / Float(vb.width), Float(guide.height) / Float(vb.height))
+        var opt = SIMD2<Int32>(Self.candRadius, Self.wideSAD), lam = Self.lambda, G = Float(Self.grid)
+        let splatSides: [(F: MTLTexture, sgn: Float)] = [(fA, -1), (fB, 1)].filter { !(Self.oneSide && $0.sgn < 0) }
+        let reo = Self.reorder && !profile
+        var emaDone = false
+        func emaPass() {
+            var rate: Float = hudClear ? 1 : 1.0 / 32
+            e.setTexture(gb, index: 0); e.setBuffer(emaBuf, offset: 0, index: 0); e.setBytes(&rate, length: 4, index: 1)
+            dispatch(e, psoEma, guide)
+        }
+        var outs: [MTLTexture] = []
+        let par = parallel && !profile && passes.count > 1
+        func splat(_ tp: TPass) {
+            for sd in splatSides {
+                var spp = SIMD4<Float>(glob.x, glob.y, sd.sgn, Self.splatMaxCost)
+                e.setTexture(sd.F, index: 0); e.setBuffer(sd.sgn < 0 ? tp.spA : tp.spB, offset: 0, index: 0); e.setBytes(&spp, length: 16, index: 1)
+                e.setBytes(&G, length: 4, index: 2)
+                e.setTexture(sd.F === fA ? fB : fA, index: 1)
+                e.setBuffer(hudS[hudPar], offset: 0, index: 3); e.setBytes(&hudOn, length: 4, index: 4)
+                e.setBuffer(hudAny, offset: hudPar * 4, index: 5); e.setBuffer(gAny, offset: 12, index: 8)
+                dispatch(e, tp.splat, gridSize)
+            }
+        }
+        func select(_ tp: TPass, _ gm: MTLTexture) {
+            e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(vb, index: 2); e.setTexture(va, index: 3)
+            e.setTexture(gm, index: 4)
+            e.setBytes(&blk, length: 8, index: 0)
+            e.setBuffer(badCount, offset: 0, index: 1)
+            var spOn = SIMD4<Float>(1, 0, G, Self.splatHard)
+            e.setTexture(fA, index: 5); e.setTexture(fB, index: 6)
+            e.setBuffer(tp.spA, offset: 0, index: 5); e.setBuffer(tp.spB, offset: 0, index: 6); e.setBytes(&spOn, length: 16, index: 7)
+            e.setBytes(&glob, length: 8, index: 2)
+            e.setBytes(&opt, length: 8, index: 3)
+            e.setBytes(&lam, length: 4, index: 4)
+            e.setBuffer(hudS[hudPar], offset: 0, index: 8); e.setBuffer(hudS[1 - hudPar], offset: 0, index: 9); e.setBytes(&hudOn, length: 4, index: 10)
+            e.setBuffer(emaBuf, offset: 0, index: 11)
+            e.setBuffer(hudAny, offset: hudPar * 4, index: 12); e.setBuffer(hudAny, offset: (1 - hudPar) * 4, index: 13)
+            e.setTexture(gridAlt, index: 7)
+            dispatch(e, tp.select, gridSize)
+        }
+        func gridfix(_ tp: TPass, _ gm: MTLTexture, _ gx: MTLTexture) {
+            var th = SIMD2<Float>(Self.holeCost, 0.06)
+            e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(gm, index: 2); e.setTexture(gx, index: 3)
+            e.setTexture(fA, index: 4); e.setTexture(fB, index: 5)
+            e.setBytes(&G, length: 4, index: 0); e.setBuffer(hudS[hudPar], offset: 0, index: 1); e.setBytes(&hudOn, length: 4, index: 2)
+            e.setBytes(&th, length: 8, index: 3); e.setBuffer(hudAny, offset: hudPar * 4, index: 4)
+            dispatch(e, tp.gridFix, gridSize)
+        }
+        let fix = (Self.p2 & 64) != 0 || (Self.p3 & 8) != 0
+        if par {
+            for tp in passes { splat(tp) }
+            barrier()
+            for (pi, tp) in passes.enumerated() { select(tp, grids[pi].gm) }
+            barrier()
+            if Self.hud { emaPass(); emaDone = true }
+            for (pi, tp) in passes.enumerated() {
+                if fix { gridfix(tp, grids[pi].gm, grids[pi].gx) }
+                outs.append(fix ? grids[pi].gx : grids[pi].gm)
+            }
+        }
+        for (pi, tp) in passes.enumerated() where !par {
+            if pi > 0 { barrier() }
+            // run: splatPass
+            for sd in splatSides {
+                var spp = SIMD4<Float>(glob.x, glob.y, sd.sgn, Self.splatMaxCost)
+                e.setTexture(sd.F, index: 0); e.setBuffer(sd.sgn < 0 ? tp.spA : tp.spB, offset: 0, index: 0); e.setBytes(&spp, length: 16, index: 1)
+                e.setBytes(&G, length: 4, index: 2)
+                e.setTexture(sd.F === fA ? fB : fA, index: 1)
+                e.setBuffer(hudS[hudPar], offset: 0, index: 3); e.setBytes(&hudOn, length: 4, index: 4)
+                e.setBuffer(hudAny, offset: hudPar * 4, index: 5); e.setBuffer(gAny, offset: 12, index: 8)
+                dispatch(e, tp.splat, gridSize)
+            }
+            cut("r11.splat")
+            // run: selectPass
+            let (gm, gx) = grids[pi]
+            var selOut = gm
+            e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(vb, index: 2); e.setTexture(va, index: 3)
+            e.setTexture(selOut, index: 4)
+            e.setBytes(&blk, length: 8, index: 0)
+            e.setBuffer(badCount, offset: 0, index: 1)
+            var spOn = SIMD4<Float>(1, 0, G, Self.splatHard)
+            e.setTexture(fA, index: 5); e.setTexture(fB, index: 6)
+            e.setBuffer(tp.spA, offset: 0, index: 5); e.setBuffer(tp.spB, offset: 0, index: 6); e.setBytes(&spOn, length: 16, index: 7)
+            e.setBytes(&glob, length: 8, index: 2)
+            e.setBytes(&opt, length: 8, index: 3)
+            e.setBytes(&lam, length: 4, index: 4)
+            e.setBuffer(hudS[hudPar], offset: 0, index: 8); e.setBuffer(hudS[1 - hudPar], offset: 0, index: 9); e.setBytes(&hudOn, length: 4, index: 10)
+            e.setBuffer(emaBuf, offset: 0, index: 11)
+            e.setBuffer(hudAny, offset: hudPar * 4, index: 12); e.setBuffer(hudAny, offset: (1 - hudPar) * 4, index: 13)
+            e.setTexture(gridAlt, index: 7)
+            dispatch(e, tp.select, gridSize)
+            let last = pi == passes.count - 1
+            if (Self.p2 & 64) != 0 || (Self.p3 & 8) != 0 {
+                cut("r11.select")
+                if reo && last && Self.hud { emaPass(); emaDone = true }
+                var th = SIMD2<Float>(Self.holeCost, 0.06)
+                e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(gm, index: 2); e.setTexture(gx, index: 3)
+                e.setTexture(fA, index: 4); e.setTexture(fB, index: 5)
+                e.setBytes(&G, length: 4, index: 0); e.setBuffer(hudS[hudPar], offset: 0, index: 1); e.setBytes(&hudOn, length: 4, index: 2)
+                e.setBytes(&th, length: 8, index: 3); e.setBuffer(hudAny, offset: hudPar * 4, index: 4)
+                dispatch(e, tp.gridFix, gridSize)
+                selOut = gx
+                cut("r11.gridfix")
+            } else if reo && last && Self.hud { barrier(); emaPass(); emaDone = true }
+            outs.append(selOut)
+        }
+        if Self.hud && !emaDone { barrier(); emaPass() }
+        e.endEncoding()
+        if profile { cmd.commit(); cmd.waitUntilCompleted(); Self.stageMs["r11.ema", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000) }
+        hudClear = false
+        hudPar = 1 - hudPar
+        return outs
+    }
+}
+
+/// A second engine on a pair's own fields (FramePortal's Motion AI): asked for every pair, encodes its pack into the
+/// pair's command buffer after this engine's first splat, gets this engine's midpoint grid of every made frame after
+/// its grid fix, and finishes the pair's frames once that buffer retired. This engine's frames are the fallback
+/// whenever it declines, fails or is late (its warps then run from a deferred buffer). One pair at a time.
+@available(macOS 26.0, iOS 26.0, *)
+public protocol MotionPairRefiner: AnyObject, Sendable {
+    /// Take this pair (`phases` made frames: 1, or 3 for 4x)? `eligible` false: a pair the refiner cannot cover (fade
+    /// guard, phase split, profiling). False = this engine alone (the refiner records why).
+    func begin(pair: Int, device: MTLDevice, width: Int, height: Int, phases: Int, eligible: Bool) -> Bool
+    /// The pair's buffer `cmd` (no encoder open) holds every input: encode what the refiner needs in it (an event
+    /// signal; the refiner's own work goes to its own buffers). False: nothing encoded, refiner released.
+    func encode(_ cmd: MTLCommandBuffer, _ i: MotionRefineInputs) -> Bool
+    /// Optional, right after `begin` (before the anchored search is done): encode into `cmd` (no encoder open, committed
+    /// by the caller) the part of `encode` that does not read the anchored fields `fA` / `fB`. True: `encode` then does
+    /// the rest only.
+    func encodeEarly(_ cmd: MTLCommandBuffer, _ i: MotionRefineInputs) -> Bool
+    /// The buffer holding `encode`'s work, before its commit (the refiner may start on its completion). The rest of
+    /// this engine's pair runs in later buffers.
+    func attach(_ cmd: MTLCommandBuffer, pair: Int)
+    /// This engine's final midpoint grid of made frame `phase` (rgba16Float on the selection grid: d guide px, cost,
+    /// side) is encoded in `cmd`, no encoder open: encode what the refiner takes from it into `cmd` (own encoders).
+    /// `last`: the pair's last one (the refiner may then wait for `cmd`).
+    func encodeMid(_ cmd: MTLCommandBuffer, phase: Int, mid: MTLTexture, last: Bool)
+    /// Optional: the subtitle guard's glyph mask (`MotionRefineInputs.glyphMask`) is complete at the end of `cmd` (no
+    /// encoder open; committed after this pair's last selection buffer).
+    func encodeGlyph(_ cmd: MTLCommandBuffer)
+    /// The pair ends without the refiner's frames (failed, or a cut / rejected repeat). `made`: it was a fallback.
+    func cancel(made: Bool)
+    /// This engine's pair is decided (made): deliver(true) = use the refiner's frames (the ones `encode` got);
+    /// false = this engine's own (its deferred warps are then committed).
+    func refine(pair: Int, deliver: @escaping @Sendable (Bool) -> Void)
+}
+@available(macOS 26.0, iOS 26.0, *)
+public extension MotionPairRefiner {
+    func encodeEarly(_ cmd: MTLCommandBuffer, _ i: MotionRefineInputs) -> Bool { false }
+    func encodeGlyph(_ cmd: MTLCommandBuffer) {}
+}
+
+/// What a refiner reads from a pair, and its own output planes (8-bit 420v or 10-bit x420 views), one per made frame.
+@available(macOS 26.0, iOS 26.0, *)
+public struct MotionRefineInputs: @unchecked Sendable {
+    public var yA, cA, yB, cB: MTLTexture
+    public var yOs, cOs: [MTLTexture]
+    /// VideoToolbox fields (rg16Float, guide px): A -> B and B -> A.
+    public var va, vb: MTLTexture
+    /// Anchored fields (rgba16Float on the selection grid, guide px).
+    public var fA, fB: MTLTexture
+    /// The engine's guides of the pair (r8Unorm, guide size; B's normalized one under the fade guard).
+    public var gA, gB: MTLTexture
+    /// Static-HUD state, float2 per grid cell (.y > 0.5: the cell is held as HUD); `hudOn` false: none.
+    public var hud: MTLBuffer
+    public var hudOn: Bool
+    public var cells: MotionInterpolator.Size, grid: Int, guide: MotionInterpolator.Size
+    /// Subtitle guard: glyph classes per guide px (r16Uint, band rows) and its found-flag buffer; nil = off.
+    public var glyphMask: MTLTexture?, glyphAny: MTLBuffer?
+    public var band: SIMD2<Int32>
+    /// Phase t of every made frame (0.5, or 0.25 / 0.5 / 0.75).
+    public var phases: [Float]
+    public var tenBit: Bool { yA.pixelFormat == .r16Unorm }
 }

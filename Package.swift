@@ -11,6 +11,7 @@ let package = Package(
     targets: [
         .target(name: "Motion", path: "Sources/Motion"),
         .executableTarget(name: "motion-bench", dependencies: ["Motion"], path: "Sources/motion-bench"),
+        .testTarget(name: "MotionTests", dependencies: ["Motion"], path: "Tests/MotionTests"),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -6,7 +6,7 @@ Motion has its own version number, separate from the FramePortal app it ships in
 
 | Motion | Shipped in FramePortal | Summary |
 |---|---|---|
-| **v0.8-beta** | v2.1.13 | Fade and exposure guard, fewer GPU drains (−0.6 to −1.1 ms p50, bit-identical), phase-split 4x behind a switch |
+| **v0.8-beta** | v2.1.13 (current through v2.1.32) | Fade and exposure guard, fewer GPU drains (−0.6 to −1.1 ms p50, bit-identical), phase-split 4x behind a switch; later: minimap panel mask and the refiner hook for Motion AI |
 | v0.7-beta | v2.1.0 | Non-blocking admission, clean repeat at hard cuts, true midpoint times, side proof fixes the subtitle square |
 | v0.6-beta | v1.14.0 | Pass 3 on by default and 1.3 ms (p95 3.1 ms) cheaper than v0.5's; pair-local subtitle guard replaces the overlay lock |
 | v0.5-beta | v1.12.0 | Faster pipeline (fused upsample + warp, no CPU waits), occlusion only when proven, soft upsample and per-pixel overlay lock |
@@ -22,7 +22,7 @@ How the numbers are measured:
   - Arrival → screen: from the network to the glass, p50 / p95.
   - Late frames: generated frames that missed their slot (the real frame was shown instead).
   - Memory slope: footprint minus the Instant Replay buffer.
-- **Real footage (`motion-bench`):** a 22-second 1080p30 HDR gameplay recording (third-party game). Frames i and i+2 make a midpoint, which is scored against the real frame i+1.
+- **Real footage (`motion-bench`):** a 22-second 1080p30 HDR gameplay recording (Clip A, driving). Frames i and i+2 make a midpoint, which is scored against the real frame i+1.
   - Y-PSNR covers the whole picture.
   - Edge PSNR covers strong-gradient pixels only: lines, poles, signs and silhouettes.
   - The gap is twice the live 30 → 60 step, so this is a harsh test.
@@ -30,16 +30,53 @@ How the numbers are measured:
 
 ## Current standing
 
-| | Apple FrameGen | Motion v0.2-beta | Motion v0.4-beta | Motion v0.5-beta (P3=7) | **Motion v0.6-beta** |
+| | Apple FrameGen | Motion v0.2-beta | Motion v0.4-beta | Motion v0.6-beta | **Motion v0.8-beta** |
 |---|---|---|---|---|---|
-| Real footage Y-PSNR | 28.17 dB | 27.85 dB | 28.66 dB | 29.41 dB | **29.39 dB** |
-| Real footage edge PSNR | 26.61 dB | 24.81 dB | 26.06 dB | 26.67 dB | **26.68 dB** |
-| Steadiness (all pixels) | 24.72 dB | 24.48 dB | 25.23 dB | 25.82 dB | **25.81 dB** |
-| Generated frame p50 / p95 (offline bench) | 14.5 / 15.3 ms | ~11 / 15 ms | 12.0 / 13.9 ms | 14.5 / 18.5 ms (P3 off: 10.9 / 12.7) | **13.3 / 15.4 ms** |
+| Real footage Y-PSNR | 28.17 dB | 27.85 dB | 28.66 dB | 29.39 dB | **29.43 dB** |
+| Real footage edge PSNR | 26.61 dB | 24.81 dB | 26.06 dB | 26.68 dB | **26.72 dB** |
+| Steadiness (all pixels) | 24.72 dB | 24.48 dB | 25.23 dB | 25.81 dB | **25.81 dB** |
+| Generated frame p50 / p95 (offline bench) | 14.5 / 15.3 ms | ~11 / 15 ms | 12.0 / 13.9 ms | 13.3 / 15.4 ms | **12.68 / 15.35 ms** |
 | Synthetic HUD pixels wrong | 2.58 % | 7.6 % | **0.00 %** | **0.00 %** | **0.00 %** |
-| Live generated frame p50 / p95 | 22.4 / 26.0 ms | 9.0 / 11.7 ms (11.3 / 21.1 with 60 FPS recording) | not measured yet | not measured yet | not measured yet |
+| Live generated frame p50 / p95 | 22.4 / 26.0 ms | 9.0 / 11.7 ms (11.3 / 21.1 with 60 FPS recording) | not measured | not measured | **11.50 / 14.50 ms** (2026-11-30) |
 
-**Verdict:** Motion v0.6 ships the Pass 3 picture by default (soft upsample, subtitle guard, frame-edge fade) at the v0.5 P3=7 quality (−0.02 dB Y, +0.01 dB edge) for 1.3 ms less p50 and 3.1 ms less p95. It still costs +2.4 ms p50 / +2.7 ms p95 over v0.5's default (Pass 3 off): the target was +1.0 / +1.5 ms and is missed. The subtitle and the trunk are clean; a faint outline and a small dark square can remain next to the first letter of a subtitle line over moving shadow, where v0.5's overlay lock was cleaner. Apple stays the default until a live A/B.
+**Verdict:** Motion v0.8-beta is the shipping engine: the best quality on the reference clip, a fade and exposure guard, and 0.6 to 1.1 ms less p50 than v0.7 at bit-identical output. Motion AI (a Neural Engine refiner on top of Motion's own fields, see below) made frames faster than v0.8 in a live test, but stays an opt-in beta until it handles UI pop-ups as cleanly as v0.8.
+
+---
+
+## Motion AI: a Neural Engine refiner on Motion's fields (2026-11-24 to 2026-11-30)
+
+Motion AI is a second engine that plugs into Motion through the `MotionPairRefiner` hook (see [MOTION.md](MOTION.md#refiner-hook-motion-ai-interface)). It reuses Motion's VideoToolbox fields, anchored fields, static-HUD state, subtitle mask and final midpoint grid, runs a small model on the Neural Engine, and warps the made frame on the GPU. Motion's own frame stays the per-pair fallback. **The model and its weights are not in this repository**; this log records the architecture and the measurements only.
+
+### Live test (2026-11-30)
+
+A live PS5 stream over a long-distance internet route (Wi-Fi 5 GHz), walking through a game world, Motion AI against Motion v0.8 in the same session setup:
+
+| | Motion v0.8 | **Motion AI** |
+|---|---|---|
+| Made frame p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
+| GPU time | 8.55 ms | **7.55 ms** |
+| Repeated frames | | **0** |
+| Late fallbacks to v0.8 | | 2 of 4,596 pairs |
+
+Poles, wires, fences and the minimap stayed clean in the crops. Pop-up UI boxes (a map's info boxes) still break up on AI frames, so Motion v0.8 went back to being the default and Motion AI stays opt-in.
+
+### How it got there
+
+| Step | What changed | Measured |
+|---|---|---|
+| Timing gate (stand-in model) | Guides → VideoToolbox → Metal pack → Core ML on the Neural Engine → Metal resolve + warp, every tensor a zero-copy FP16 IOSurface | 13 / 13 compute ops on the Neural Engine; prediction alone p50 0.55-0.59 / p95 0.75-0.81 ms; ANE in the chain p50 0.82-1.31 / p95 1.13-1.79 ms (quiet machine, 30 Hz pacing) |
+| First live build (2026-11-24) | Model runs in parallel with Motion's own tail; Motion's frame is shown if the AI frame is more than 3 ms late | AI on 98 % of the pairs; made frame 12.58 / 16.99 ms vs v0.8 12.68 / 14.95 ms (p50 / p95, same round) |
+| LayeredMix model + Motion's midpoint geometry | Motion's final midpoint grid drives the AI warp; the model blends layers | Steadiness 31.60 dB vs v0.8 31.97 dB on the eval clip; made frame 11.77 / 12.91 ms vs v0.8 13.93 / 15.75 ms (30 → 60), 15.18 / 16.95 vs 22.97 / 26.58 ms (30 → 120) |
+| Speed pass | Anchored search first, one resolve + warp buffer, the pack reads the raw fields; Motion's warps deferred and committed only on a fallback | Live path vs v0.8: −0.38 / −0.36 ms (p50 / p95) at 30 → 60, −1.42 / −2.43 ms at 30 → 120, faster in every round |
+| Subtitle and fade handling | Subtitle hold pass on AI frames (opt in); a fade-guard pair keeps the next 8 pairs on v0.8 | Engine switches inside the fade windows: 25 → 6 |
+
+With no refiner set, Motion's output is byte-identical to v0.8 (60 and 120 FPS digests), and so is a forced fallback.
+
+---
+
+## Motion v0.8-beta: minimap panel mask (2026-11-29)
+
+The lower-left panel box (x 30-450, y 820-1050 at 1080p) keeps the zero vector, with no moving override and no hole pull, while the previous pair saw at least 6 static-edge cells inside it. World shadows seen through a translucent minimap panel then cross-fade instead of warping. `MFG_PANEL=0` turns it off. PSNR equal on the bench clips, about +0.1 ms.
 
 ---
 
@@ -63,7 +100,7 @@ Based on the v0.8 speedups below (`MFG_PRE`, `MFG_SPLIT`, `MFG_HUDSKIP`, `MFG_RE
 
 | Bench | v0.8 base | v0.8 + fade guard | Digest |
 |---|---|---|---|
-| Gameplay 300 | 29.40 / 26.69 / 25.81 | **29.43 / 26.72 / 25.81** | changed: one pair (117, a big white sign and flash) triggers; the 4 static pairs are identical |
+| Clip A 300 | 29.40 / 26.69 / 25.81 | **29.43 / 26.72 / 25.81** | changed: one pair (117, a big white sign and flash) triggers; the 4 static pairs are identical |
 | Rec 1 @100 s, 300, every pair | 38.06 / 33.57 | 38.06 / 33.57 | identical `fe690cdad934208e` |
 | Rec 7 @2 s (stride 2, 120) | 30.79 / 27.05 | 30.79 / 27.05 | identical |
 | Rec 7 @26 s (a fade) | 31.73 / 24.86 / 28.67 | **32.04 / 24.88 / 28.79** | changed (27 fade pairs) |
@@ -74,7 +111,7 @@ Based on the v0.8 speedups below (`MFG_PRE`, `MFG_SPLIT`, `MFG_HUDSKIP`, `MFG_RE
 | Rec 5 @194.4 s, stride 2, 40 (map close) | 36.83 / 31.37 / 36.65 | **41.93 / 32.80 / 39.24** | (50/50 blend: 42.21) |
 | Rec 6 @10.8 s, every pair: dark-speck pixels per made frame | 621 / 494 / 2121 / 990 / 2743 / 12060 / 4563 | **0 in all 12 pairs** | |
 
-**Cost** (gameplay 300, Motion only, 4 interleaved rounds each, order reversed every other round; mean of the round p50 / p95):
+**Cost** (Clip A 300, Motion only, 4 interleaved rounds each, order reversed every other round; mean of the round p50 / p95):
 
 | Build | Made p50 | Made p95 | GPU p50 |
 |---|---|---|---|
@@ -98,11 +135,11 @@ The guard costs nothing measurable on pairs without a fade (−0.08 ms, inside t
 
 ## Motion v0.8-beta: fewer drains, phase-split 4x (2026-11-24)
 
-Bench clip: the gameplay recording (300 midpoints, Motion only). Interleaved A/B on the M2, 4 rounds per set, every other round in reversed order. Ranges are [min-max] over the rounds. Runs that overlapped a live stream were stopped and discarded. Other offline benches shared the machine, so single runs vary by about ±0.6 ms p50.
+Bench clip: Clip A (driving, 300 midpoints, Motion only). Interleaved A/B on the M2, 4 rounds per set, every other round in reversed order. Ranges are [min-max] over the rounds. Runs that overlapped a live stream were stopped and discarded. Other offline benches shared the machine, so single runs vary by about ±0.6 ms p50.
 
 ### 60 FPS: what ships on by default
 
-| Switch | Parity (gameplay digest) | Frame p50 ms | Frame p95 ms | GPU p50 ms |
+| Switch | Parity (Clip A digest) | Frame p50 ms | Frame p95 ms | GPU p50 ms |
 |---|---|---|---|---|
 | v2.1.0 (base), set 1 / set 2 | `2df0f73d39e14499` | 13.46 [13.24-13.50] / 13.71 [12.77-14.06] | 16.23 / 20.18 | 9.56 / 9.82 |
 | v0.8, all switches off | exact | 13.59 [13.24-13.77] / 13.14 [12.54-13.71] | 16.74 / 16.47 | 9.72 / 9.43 |
@@ -113,7 +150,7 @@ Bench clip: the gameplay recording (300 midpoints, Motion only). Interleaved A/B
 | `MFG_PRE` + `MFG_HUDSKIP` | exact | 12.96 [12.46-13.75] | 17.86 | 8.96 |
 | **All four (new default)**, set 1 / set 2 | exact | **12.89 [12.63-13.83] / 12.61 [12.51-15.13]** | 17.72 / **15.93** | 9.07 / **8.86** |
 
-- **Result:** −0.6 to −1.1 ms p50 and about −0.7 ms GPU p50 against v2.1.0, bit-identical. Quality is unchanged: 29.40 / 26.69 / 25.81 dB on gameplay, 38.06 / 33.57 dB on Rec 1 (from 100 s, 300 pairs, every pair; digest `fe690cdad934208e` with and without the four switches), synthetic 26.1 / 19.5 dB with 0.00 % HUD error.
+- **Result:** −0.6 to −1.1 ms p50 and about −0.7 ms GPU p50 against v2.1.0, bit-identical. Quality is unchanged: 29.40 / 26.69 / 25.81 dB on Clip A, 38.06 / 33.57 dB on Rec 1 (from 100 s, 300 pairs, every pair; digest `fe690cdad934208e` with and without the four switches), synthetic 26.1 / 19.5 dB with 0.00 % HUD error.
 - **Most of the gain is `MFG_PRE`:** the clears, the subtitle seed pre-test and the anchored search's zero and temporal-seed scores run while VideoToolbox searches.
 - **`MFG_REORDER` alone measured slower** (GPU 10.00 ms), but it helps in combination. It is kept on with the others because the four-switch set is the fastest measured configuration in both sets.
 - **Target missed:** 10.5 / 12.0 ms p50 / p95. The best set is at 12.6 ms p50. About 2.3 ms of that is the VideoToolbox wait and 0.5 ms the guide. The warp (`mfg_upwarp`, 4.4-4.7 ms) is limited by latency and occupancy (768 threads for the glyph kernel), not by texture layout. A plain 2×2 warp kernel takes 0.24 ms.
@@ -123,7 +160,7 @@ Bench clip: the gameplay recording (300 midpoints, Motion only). Interleaved A/B
 | Switch | Result |
 |---|---|
 | `MFG_AEXIT` (per-row early exit in the anchored match) | Not exact: digest `095f409998635451`. Slower: GPU 10.12 ms. |
-| `MFG_REACH` (P1: measured vertical reach) | Not bit-identical (`011610ab34c63d85`), same dB to 0.01 on gameplay and Rec 1, synthetic HUD 0.00 %. With the four switches: 12.79 [12.26-13.57] / 16.11 ms, GPU 8.94: no faster than without it. 4x: 27.02 / 24.46 dB, deterministic (`6bc34c7d4a420fc0` in 4 runs, with and without the four switches). One earlier 4x run with the four switches, under heavy machine load, gave 26.99 / 24.41 dB and one failed pair (`566a07ecb80446ce`, 447 frames); not reproduced, cause unknown. Off until explained and checked live. |
+| `MFG_REACH` (P1: measured vertical reach) | Not bit-identical (`011610ab34c63d85`), same dB to 0.01 on Clip A and Rec 1, synthetic HUD 0.00 %. With the four switches: 12.79 [12.26-13.57] / 16.11 ms, GPU 8.94: no faster than without it. 4x: 27.02 / 24.46 dB, deterministic (`6bc34c7d4a420fc0` in 4 runs, with and without the four switches). One earlier 4x run with the four switches, under heavy machine load, gave 26.99 / 24.41 dB and one failed pair (`566a07ecb80446ce`, 447 frames); not reproduced, cause unknown. Off until explained and checked live. |
 
 The quality trades from the paused section (`MFG_SUBALL=0`, `MFG_PRING=0`, `MFG_APROP=2 MFG_STEPS=4,1`, `MFG_SOFTC=2`, `MFG_SOFTTOP=2`) all miss the 29.40 / 26.69 / 25.81 dB gate. None ships.
 
@@ -158,7 +195,7 @@ Inputs: the independent v0.6 audit and the live 720p59.7 recording Rec 2 (10,025
 
 | | Apple | Motion v0.6-beta | **Motion v0.7-beta** |
 |---|---|---|---|
-| Gameplay Y / edge / steady (300 midpoints) | 28.17 / 26.61 / 24.72 dB | 29.39 / 26.68 / 25.81 dB | **29.40 / 26.69 / 25.81 dB** |
+| Clip A Y / edge / steady (300 midpoints) | 28.17 / 26.61 / 24.72 dB | 29.39 / 26.68 / 25.81 dB | **29.40 / 26.69 / 25.81 dB** |
 | Frame p50 / p95, same order (v0.6 first, 3 rounds) | 14.5 / 15.3 ms | 12.51-12.66 / 14.66-18.91 ms | 13.22-14.13 / 19.16-22.84 ms |
 | Frame p50 / p95, reversed order (v0.7 first) | | 13.53 / 18.38 ms | 12.65 / 18.10 ms |
 | GPU p50 (same three rounds) | | 8.66-8.74 ms | 9.14-10.17 ms (reversed order: 8.81 vs 9.63) |
@@ -173,16 +210,16 @@ Cost: no measurable change; the 10.5 / 12.0 ms target is **missed** (see P2).
 ### P0: live smoothness
 
 - **Non-blocking admission.** `trySubmit` / `trySubmit4` answer `.busy` at once while a pair holds the engine (the live path shows the real frame instead of waiting up to 250 ms). The pair state (last guide, temporal-seed parity, HUD buffers, pools, a generation id) lives on one serial owner queue; the state flips before the commit, so the completion that releases the slot can never race it. The 250 ms timer is an off-path watchdog: it reports a timeout, resets the seeds and keeps the slot until the GPU work really retires. 30 busy pairs in a row count as one watchdog timeout in the app. Both endpoints are validated, and a failed guide command buffer stops the pair before VideoToolbox.
-- **Hard scene cuts → clean repeat.** Guide texture change ≥ 0.45, histogram distance ≥ 0.45 and ≥ 5 % of cells costing over 0.04: every made frame of the pair is an exact copy of A, seeds reset. Replay of Rec 2: exactly the two map → menu cuts (107.4 s and 117.9 s, real frames 6407 / 7034); nothing on the gameplay clip (max 0.62 / 0.39).
+- **Hard scene cuts → clean repeat.** Guide texture change ≥ 0.45, histogram distance ≥ 0.45 and ≥ 5 % of cells costing over 0.04: every made frame of the pair is an exact copy of A, seeds reset. Replay of Rec 2: exactly the two map → menu cuts (107.4 s and 117.9 s, real frames 6407 / 7034); nothing on the Clip A clip (max 0.62 / 0.39).
 - **Skipped pairs.** The 572 real → real pairs in Rec 2 are not rejections: the engine rejects 1 of 5,296 pairs in a faithful replay (43.6 dB agreement with the recorded made frames), and the file has a frame every 10 ticks (16.7 ms) at those places: they are sharp made frames the forensic classifier labelled real. A rejected pair is now a clean repeat of A instead of a skip (`MFG_REJECT=skip` for v0.6).
 - **True midpoint times.** Made frames are stamped halfway between the two real frames' actual times (they arrive 30-37 ms apart), for display and recording; 4x at t of the actual gap. A fixed "newer − 16.7 ms" could fall before the older frame and be dropped by the recorder.
 
 ### P1: picture
 
-- **Side proof (on).** A proven one-sided cell now carries the cost of the background vector it actually uses (it carried the cheaper rejected vector's cost, so the fade and the soft upsample treated it as a confident match), and the 1-ring pull no longer hands a proven one-sided cell an unproven vector. This removes the 8-px light square left of the first subtitle letter at Rec 1 @01:45, which was not glyph leakage: it stays with `MFG_HOLE=0`, `MFG_GGROW=0`, `MFG_GLYPH=0`, `MFG_SOFT=0` and the footprint mask, and goes only with the proof. +0.01 dB gameplay, +0.1 dB synthetic object.
+- **Side proof (on).** A proven one-sided cell now carries the cost of the background vector it actually uses (it carried the cheaper rejected vector's cost, so the fade and the soft upsample treated it as a confident match), and the 1-ring pull no longer hands a proven one-sided cell an unproven vector. This removes the 8-px light square left of the first subtitle letter at Rec 1 @01:45, which was not glyph leakage: it stays with `MFG_HOLE=0`, `MFG_GGROW=0`, `MFG_GLYPH=0`, `MFG_SOFT=0` and the footprint mask, and goes only with the proof. +0.01 dB Clip A, +0.1 dB synthetic object.
 - **Footprint mask (`MFG_GFOOT`, off):** no visible change, −0.02 dB on Rec 1.
 - **`MFG_SOFTS`:** 0.06 is the value behind the reference triplet; 0.12 gives 29.42 / 26.72 / 25.82 but −0.3 dB on the synthetic object. Unchanged.
-- **x420:** 60 gameplay midpoints decoded 10-bit had 146.9 M non-canonical words (all of them); now 0 (+0.01 dB).
+- **x420:** 60 Clip A midpoints decoded 10-bit had 146.9 M non-canonical words (all of them); now 0 (+0.01 dB).
 - **Not fixed:** the palm entering at the right edge (153.97 s) is still a semi-transparent smear: an object entering the frame has no match in A, so no vector carries it (the anchored search may not leave the frame). The building patch at 77.5 s and the pillar at 17.75 s look the same as v0.6 in the replay.
 
 ### P2: speed (missed)
@@ -199,9 +236,9 @@ Exact early exit in the selection (`MFG_SELX`): bit-identical but 0.1 ms slower 
 
 Three made frames per real pair (t = 0.25, 0.5, 0.75) for 120 Hz displays, off by default (the app settings, shown only at 120 Hz). Pair-level work runs once; splat, select, grid fix and the warp run per t from time-specialised kernels.
 
-**60 FPS path unchanged:** with the 4x code in, the gameplay bench gives the same dB on every one of the 300 midpoints, and the first 120 dumped midpoints are byte-identical PNGs.
+**60 FPS path unchanged:** with the 4x code in, the Clip A bench gives the same dB on every one of the 300 midpoints, and the first 120 dumped midpoints are byte-identical PNGs.
 
-gameplay clip, 4x bench, 150 pairs (frames i and i+4, scored against the real i+1..i+3; four times the live 30 → 120 step):
+Clip A, 4x bench, 150 pairs (frames i and i+4, scored against the real i+1..i+3; four times the live 30 → 120 step):
 
 | t | Motion Y / edge | Plain blend (1 − t)·A + t·B, Y / edge |
 |---|---|---|
@@ -209,7 +246,7 @@ gameplay clip, 4x bench, 150 pairs (frames i and i+4, scored against the real i+
 | 0.50 | 26.55 / 24.07 dB | 24.69 / 22.59 dB |
 | 0.75 | 27.34 / 24.67 dB | 25.42 / 22.76 dB |
 
-Whole pair (three made frames, 1080p, MacBook Air M2, five runs): p50 20.5-22.1 ms, p95 27.3-29.6 ms; GPU p50 / p95 about 17 / 25 ms. The pair must finish within the 33 ms real-frame period, so the cost guard falls back to 60 FPS when the median over 24 pairs passes 25 ms or 6 pairs pass 30 ms. A first try with 20 / 25 ms tripped within 17-23 pairs on this machine; at 25 / 30 ms the replayed guard does not trip on the gameplay clip. 4K would cost about four times as much and is expected to fall back on an M2.
+Whole pair (three made frames, 1080p, MacBook Air M2, five runs): p50 20.5-22.1 ms, p95 27.3-29.6 ms; GPU p50 / p95 about 17 / 25 ms. The pair must finish within the 33 ms real-frame period, so the cost guard falls back to 60 FPS when the median over 24 pairs passes 25 ms or 6 pairs pass 30 ms. A first try with 20 / 25 ms tripped within 17-23 pairs on this machine; at 25 / 30 ms the replayed guard does not trip on the Clip A clip. 4K would cost about four times as much and is expected to fall back on an M2.
 
 Visual (Rec 1 @01:45, pair 72): the three frames step evenly between A and B, the subtitle stays whole in all three; the small ghost left of the first letter (see v0.6 below) shows at t = 0.25 / 0.5 / 0.75 too.
 
@@ -219,7 +256,7 @@ Not checked: live presentation on a 120 Hz display (no session run), recording w
 
 ## Motion v0.6-beta (v1.14.0): Pass 3 by default, subtitle guard (2026-11-24)
 
-Bench: the gameplay clip, 300 midpoints, three interleaved rounds against the v0.5 binary (MacBook Air M2, background load from the network client and a browser). dB are identical in every round; the times are the means of the three rounds.
+Bench: Clip A, 300 midpoints, three interleaved rounds against the v0.5 binary (MacBook Air M2, background load from the network client and a browser). dB are identical in every round; the times are the means of the three rounds.
 
 | Build | Y / edge / steady (dB) | Frame p50 / p95 (ms) | GPU p50 / p95 (ms) |
 |---|---|---|---|
@@ -235,7 +272,7 @@ Gates: Y ≥ 29.36 and edge ≥ 26.62 (the v0.5 P3=7 values minus 0.05) pass. Sy
 
 - **Soft upsample in registers.** v0.5 gathered up to 10 merged vectors per pixel in a dynamically indexed array; the spilled registers made the warp stage about 4 ms slower than the hard pick. v0.6 streams the 3×3 cells into at most three entries (a cell joins an entry within `max(2 px, 0.3 |v|)` on the same side), scores them at the pixel and warps the three strongest. Tried and dropped: a fixed 9-slot array (as slow), one thread per 2×2 pixels sharing the gather (slower: less parallelism). Cost scale 0.12 (was 0.06) and unchanged-pixel rule 0.004 (was 0.012): +0.04 dB. Two entries instead of three: −0.03 dB, 0.1 ms faster, more 8-px blocks on shadowed road.
 - **Pair-local subtitle guard (`MFG_GLYPH`, replaces the overlay lock).** Per pair, in the lower band of the picture (70-98 % of the height): bright strokes next to dark edges are seeds. A seed is steady (same place, same shape in A and B, not explained by the local world motion), an onset (in B only) or an offset (in A only). Seeds must group (three 8-px bins of 7 along the row) to count; the mask grows over unchanged pixels and bright strokes near a seed bin. Steady pixels take the plain blend, offset pixels take A; a warp never samples a glyph pixel of a frame that holds it (anti-copy: that side is dropped; both sides: the blend). No stacked duplicates in the checked frames. The world vector is the VideoToolbox vector that best explains a 4×4 patch (zero excluded): with the zero vector allowed, every steady subtitle was "explained" and the guard found nothing; with any vector allowed, road grain made false seeds (−0.5 dB). Rows that cannot reach a glyph run a copy of the warp kernel compiled without the guard; the band rows run the guarded kernel only within 48 px of a glyph row of this pair (indirect dispatch). Cost: about 0.85 ms p50 (seeds 0.29 ms, mask 0.13 ms, warp +0.4 ms).
-- **Shadow-over-road zero-mean retry (`MFG_SHADOW`, replaces `MFG_CMATCH`).** A cell whose winner and best-supported neighbour vector differ by more than 1 px and whose windows differ in mean brightness retries both with a zero-mean match; the alternative is admitted only if it is better by a margin, correlates (≥ 0.75) and passes a forward-backward check. Admitted cells keep both endpoints and are not stamped as 8×8 blocks. **Left off:** neutral on the gameplay bench (±0.01 dB), no visible change in the palm-shadow crops (it admits almost no cell at these thresholds; looser thresholds were also neutral), +0.1 ms.
+- **Shadow-over-road zero-mean retry (`MFG_SHADOW`, replaces `MFG_CMATCH`).** A cell whose winner and best-supported neighbour vector differ by more than 1 px and whose windows differ in mean brightness retries both with a zero-mean match; the alternative is admitted only if it is better by a margin, correlates (≥ 0.75) and passes a forward-backward check. Admitted cells keep both endpoints and are not stamped as 8×8 blocks. **Left off:** neutral on the Clip A bench (±0.01 dB), no visible change in the palm-shadow crops (it admits almost no cell at these thresholds; looser thresholds were also neutral), +0.1 ms.
 - **Frame-edge fade (`MFG_EDGE`)**, unchanged from v0.5, on.
 - **`MFG_SOFTK`:** the coordinator's run of `MFG_P3=7 MFG_SOFTK=0` on the v0.5 binary gave the exact P3=7 numbers. In this run the switch does reach the kernel on the fused path (60 midpoints, v0.5 binary: 30.01 → 29.86 dB), so the identical result most likely means the variable never got into the bench's environment. In v0.6 the register-only soft path always uses the 3×3 tent; `MFG_SOFTK` applies only to the v0.5 loop (`MFG_SOFTV2=0`).
 
@@ -259,7 +296,7 @@ Gates: Y ≥ 29.36 and edge ≥ 26.62 (the v0.5 P3=7 values minus 0.05) pass. Sy
 
 ### Pass 1: same output, less time
 
-Each step kept the output (gameplay reference clip 28.66 / 26.06 / 25.23 dB; the per-frame values match to 0.001 dB). GPU stage times on an M2, 1080p:
+Each step kept the output (Clip A 28.66 / 26.06 / 25.23 dB; the per-frame values match to 0.001 dB). GPU stage times on an M2, 1080p:
 
 | Step | Before | After |
 |---|---|---|
@@ -275,7 +312,7 @@ The 9-9.5 ms target was not reached. Finding: taking the nearest cell's vector o
 
 ### Pass 2: quality
 
-gameplay reference clip, 300 midpoints:
+Clip A, 300 midpoints:
 
 | Variant (`MFG_P2`) | Y-PSNR | Edge PSNR | Steadiness |
 |---|---|---|---|
@@ -305,7 +342,7 @@ Open:
 
 Design: see "v0.5 Pass 3" in [MOTION.md](MOTION.md). Each change sits behind a bit of `MFG_P3`. **Shipped off by default (`MFG_P3=0`)**: the cost misses the 60 FPS deadline at p95 on an M2 (table below).
 
-gameplay reference clip, 300 midpoints:
+Clip A, 300 midpoints:
 
 | Variant (`MFG_P3`) | Y-PSNR | Edge PSNR | Steadiness |
 |---|---|---|---|
@@ -335,7 +372,7 @@ Cost, GPU stage times on an M2, 1080p (machine busy, load 5-8, so the absolute n
 
 #### Pass 3 cost per bit (merge check)
 
-gameplay reference clip, 300 midpoints, interleaved runs on the same (busy) M2, made frame p50 / p95 and GPU p50 / p95:
+Clip A, 300 midpoints, interleaved runs on the same (busy) M2, made frame p50 / p95 and GPU p50 / p95:
 
 | `MFG_P3` | Y / edge / steady (dB) | Frame ms | GPU ms |
 |---|---|---|---|
@@ -373,13 +410,13 @@ Changes:
   - Masked cells keep the zero vector, and no splat may cross into or out of them.
   - The mask learns only while the camera moves, so a still cutscene background is not mistaken for HUD.
 
-Results, gameplay reference clip (300 midpoints): Y-PSNR 28.66 dB, edge PSNR 26.06 dB, 12.0 / 13.9 ms. That is about 0.6 to 0.9 ms more than v0.3. Synthetic HUD pixels wrong: 13.1 % (v0.3) → 0.00 %.
+Results, Clip A (300 midpoints): Y-PSNR 28.66 dB, edge PSNR 26.06 dB, 12.0 / 13.9 ms. That is about 0.6 to 0.9 ms more than v0.3. Synthetic HUD pixels wrong: 13.1 % (v0.3) → 0.00 %.
 
 Live clip review (1080p60 recording of a v0.2 session, real frames fed back in):
 - **Bottom edge under the car's shadow:** large blotches → a few grey 8-px blocks.
 - **Minimap:** the icons and the distance text stay intact, where v0.2 smeared them.
 
-Finding: the game's minimap is not static. The map scrolls 1-3 px a frame, so only its border and text are locked.
+Finding: Clip A's minimap is not static. The map scrolls 1-3 px a frame, so only its border and text are locked.
 
 Open:
 - Translucent or shadow layers over fast road: no single vector fits both layers.
