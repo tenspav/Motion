@@ -7,9 +7,6 @@ import CoreML
 /// 1. `MFG_AI_MODEL`: a path to an `.mlpackage` or `.mlmodelc` (local experiments; nothing is copied).
 /// 2. `Sources/Motion/Resources/MotionAI-LayeredMix-open.mlpackage`, shipped with the package as a SwiftPM resource.
 ///
-/// TODO(model): the clean open-data model is still being trained. Until it is added under `Resources/`, `isBundled` is
-/// false and `MotionAI` reports `unavailableReason` (pairs dissolve; callers should show native frames).
-///
 /// An `.mlpackage` is compiled on first use and the compiled model is cached under the user's Caches directory
 /// (`MotionAI/`), keyed by the package's size and modification date.
 public enum MotionAIModel {

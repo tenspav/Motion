@@ -4,15 +4,14 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 
 | Version | Date | Summary |
 |---|---|---|
-| **1.0-beta** | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard; open-data model in training |
+| **1.0-beta** | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
-Earlier hand-tuned releases built the motion-field stage (stage 1); they are not covered here.
 
 ## Public package: Motion AI only (2026-12-01)
 
 - The package is now the whole Motion AI chain: stage 1 (motion field, GPU), stage 2 (LayeredMix refiner, Neural Engine), stage 3 (soft OBMC compose, GPU), behind one API (`MotionAI`).
 - The model loads from the package's `Resources/` folder (compiled on first use) or from `MFG_AI_MODEL`.
-- TODO(model): the clean open-data model `MotionAI-LayeredMix-open` is still training. Until it ships, `MotionAI` dissolves every pair and reports why; model tests skip.
+- The package bundles `MotionAI-LayeredMix-open`, trained from random initialization on CC0 procedural scenes and CC BY 3.0 Blender films only (see [DATASETS.md](DATASETS.md)).
 
 ## Live check after the contention guard (2026-12-01)
 
@@ -33,37 +32,36 @@ Motion AI becomes the only engine that draws frames. A pair it does not deliver 
 
 A 1080p console stream over a long-distance internet route (Wi-Fi 5 GHz), open-world walk:
 
-| | Hand-tuned warp | **Motion AI** |
-|---|---|---|
-| Made frame, p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
-| GPU time per made frame | 8.55 ms | **7.55 ms** |
-| Repeated frames | | **0** |
-| AI frames that came late | | 2 of 4,596 pairs |
+| | **Motion AI** |
+|---|---|
+| Made frame, p50 / p95 | **11.10 / 13.70 ms** |
+| GPU time per made frame | **7.55 ms** |
+| Repeated frames | **0** |
+| AI frames that came late | 2 of 4,596 pairs |
 
 Crops of poles, wires, fences and the minimap were clean.
 
-## Faster than the hand-tuned warp in every round (2026-11-30)
+## Live-paced timing (2026-11-30)
 
 Offline, live-paced chain, medians of 3 rounds, p50 / p95:
 
-| | Hand-tuned warp | **Motion AI** |
-|---|---|---|
-| 30 → 60 FPS | 13.34 / 15.27 ms | **12.86 / 14.95 ms** |
-| 30 → 120 FPS | 19.50 / 25.62 ms | **19.21 / 23.40 ms** |
+| | **Motion AI** |
+|---|---|
+| 30 → 60 FPS | **12.86 / 14.95 ms** |
+| 30 → 120 FPS | **19.21 / 23.40 ms** |
 
-Every round was faster at both rates. What made it: the anchored search committed first, the resolve at the head of the compose buffer, and the pack reading the stage's fields directly. The stretch target (1 ms under at 60 FPS) was missed; the remaining gate is the midpoint grid finishing about 0.84 ms after the prediction.
+What made it fast: the anchored search committed first, the resolve at the head of the compose buffer, and the pack reading the stage's fields directly. The stretch target (1 ms under at 60 FPS) was missed; the remaining gate is the midpoint grid finishing about 0.84 ms after the prediction.
 
 ## Wired into the live engine (2026-11-30)
 
 The live chain's AI frames are bit-identical to the offline bench on 1,465 of 1,466 evaluation pairs (the exception is a fade pair, which goes to the dissolve path by design). A race in which a compose could bind the previous pair's grid was found and fixed (the compose now waits until every grid of its own pair is known).
 
-## First chain that beats the hand-tuned warp on quality and speed (2026-11-30)
+## The shipping chain (2026-11-30)
 
 The chain that ships: stage 1's own midpoint grid as the geometry, the frozen LayeredMix heads, and the soft OBMC compose with the gated fast forms. Y-PSNR on live 60 FPS recordings (skip-one, 66.7 ms gap):
 
 | | Steady sections | Key moments | Regression windows |
 |---|---|---|---|
-| Hand-tuned warp | 31.97 dB | 26.10 dB | 25.65 dB |
 | **Motion AI** | **32.12 dB** | **26.59 dB** | **26.04 dB** |
 
 No rings, HUD clean. Still open: the close-range large-motion mosaic is softened but present, close to what the two endpoint frames can tell.

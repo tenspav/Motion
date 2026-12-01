@@ -143,9 +143,7 @@ targets: [
 
 Motion AI loads `Sources/Motion/Resources/MotionAI-LayeredMix-open.mlpackage` (a SwiftPM resource) and compiles it on first use; the compiled model is cached in the user's Caches folder. `MFG_AI_MODEL=/path/to/model.mlpackage` overrides it for experiments.
 
-> **Clean open-data model: training in progress.** The package does not ship a model yet (`MotionAIModel.isBundled` is false), so `MotionAI` dissolves every pair and reports why, and the tests that need the model are skipped.
->
-> TODO(model): add `MotionAI-LayeredMix-open.mlpackage`, its training data list, its license and its measured numbers.
+The package ships **`MotionAI-LayeredMix-open`**, a 28K-parameter FP16 model trained from random initialization on open data only: CC0 procedural scenes made for this project and CC BY 3.0 Blender Foundation films, encoded and decoded through low-latency HEVC like a real stream. Every op runs on the Neural Engine. Clone the repo and the full engine works with no extra download. See the [model card](MODEL_CARD.md) and [DATASETS.md](DATASETS.md).
 
 The engine binds this contract (`layered-mix-v1`). Every tensor is Float16 with shape `[1, C, H, W]`, H × W = frame size / 8 (135 × 240 for 1920 × 1080; the model only takes frames of exactly 8 × its raster):
 
@@ -167,18 +165,24 @@ Compute units: `cpuAndNeuralEngine`. Every op must run on the Neural Engine to m
 
 ## Benchmarks
 
-All numbers below were measured on a **MacBook Air M2** at 1080p, with the **internal reference model** that the open-data model replaces; they will be re-measured with the open-data model. The baseline column is stage 1 drawing the frame with its own hand-tuned warp (no refiner). The source of each number is the internal progress log, entry given in brackets.
+**Bundled open-data model vs the internal reference model** (MacBook Air M2, 1080p, 30 → 60 FPS, live-paced offline chain on a 300-pair gameplay recording, 3 alternating rounds, medians; the desktop was busy, so compare the columns, not the absolute times):
 
-> TODO(model): re-measure every table with `MotionAI-LayeredMix-open` and update.
+| | Internal reference model | **MotionAI-LayeredMix-open** |
+|---|---|---|
+| Ops on the Neural Engine | 24 / 24 | **24 / 24** |
+| Neural Engine prediction, p50 / p95 | 1.0 / 1.7 ms | **1.0 / 1.6 ms** |
+| Made frame, p50 / p95 | 12.6 / 30.6 ms | **11.7 / 28.3 ms** |
+
+The tables below were measured earlier with the internal reference model, which uses the same architecture and contract. The source of each number is the internal progress log, entry given in brackets.
 
 **Live stream** (a 1080p console stream over a long-distance internet route, Wi-Fi 5 GHz, open-world walk) [1]:
 
-| | Hand-tuned warp | **Motion AI** |
-|---|---|---|
-| ⚡ Made frame, p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
-| 🖥️ GPU time per made frame | 8.55 ms | **7.55 ms** |
-| 🔁 Repeated frames | | **0** |
-| ⏱️ AI frames that came late | | 2 of 4,596 pairs |
+| | **Motion AI** |
+|---|---|
+| ⚡ Made frame, p50 / p95 | **11.10 / 13.70 ms** |
+| 🖥️ GPU time per made frame | **7.55 ms** |
+| 🔁 Repeated frames | **0** |
+| ⏱️ AI frames that came late | 2 of 4,596 pairs |
 
 A later live session (camera and map) [2]: 3,445 AI pairs, 76 held (73 fades, 2 while loading, 1 late), Neural Engine 1.1 / 1.5 ms, made frame 11.4 / 13.5 ms typical, contention guard never engaged.
 
@@ -186,15 +190,14 @@ A later live session (camera and map) [2]: 3,445 AI pairs, 76 held (73 fades, 2 
 
 | | Steady sections | Key moments | Regression windows |
 |---|---|---|---|
-| Hand-tuned warp | 31.97 dB | 26.10 dB | 25.65 dB |
 | **Motion AI** | **32.12 dB** | **26.59 dB** | **26.04 dB** |
 
 **Offline made-frame time**, live-paced chain, medians of 3 rounds, p50 / p95 [6]:
 
-| | Hand-tuned warp | **Motion AI** |
-|---|---|---|
-| 30 → 60 FPS | 13.34 / 15.27 ms | **12.86 / 14.95 ms** |
-| 30 → 120 FPS | 19.50 / 25.62 ms | **19.21 / 23.40 ms** |
+| | **Motion AI** |
+|---|---|
+| 30 → 60 FPS | **12.86 / 14.95 ms** |
+| 30 → 120 FPS | **19.21 / 23.40 ms** |
 
 **Neural Engine gate** (the model architecture before training, paced like a live stream) [7]: every op on the Neural Engine, paced prediction p95 2.1 ms. A warm-up prediction at pack time later brought the paced p50 from 2.0 to 1.7 ms [8].
 
@@ -213,9 +216,12 @@ swift test
 
 ## Datasets & Credits
 
-> **Clean open-data model: training in progress.**
->
-> TODO(credits): list the open datasets the model is trained and evaluated on, with their licenses and citations.
+The bundled model is trained only on open data (full list, licenses and SHA-256 hashes in [DATASETS.md](DATASETS.md)):
+
+- Original procedural scenes generated for this project, dedicated CC0 1.0.
+- *Big Buck Bunny* (Sunflower 1080p60 edition), CC BY 3.0, © 2008 Blender Foundation / www.bigbuckbunny.org; Sunflower edition © 2013 Janus B. Kristensen.
+- *Sintel*, CC BY 3.0, © Blender Foundation / www.sintel.org.
+- *Tears of Steel*, CC BY 3.0, (CC) Blender Foundation / mango.blender.org.
 
 - The numbers above come from gameplay recordings of console streams captured for testing (named by what they show, such as "city drive" and "open-world walk"). None of this footage is included; game footage belongs to its publishers.
 - The block motion search is Apple's VideoToolbox motion estimator, and the model runs through Apple's Core ML. Everything else is Metal and Swift in this repository.
@@ -224,4 +230,4 @@ This section is updated whenever footage used for benchmarks or training changes
 
 ## License
 
-MIT for the code. See [LICENSE](LICENSE). TODO(model): the model's license is stated here when it ships.
+MIT for the code and the bundled model weights. See [LICENSE](LICENSE). The training data attributions in [DATASETS.md](DATASETS.md) travel with the model.
