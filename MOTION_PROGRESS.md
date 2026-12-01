@@ -6,7 +6,8 @@ Motion has its own version number, separate from the FramePortal app it ships in
 
 | Motion | Shipped in FramePortal | Summary |
 |---|---|---|
-| **v0.8-beta** | v2.1.13 (current through v2.1.32) | Fade and exposure guard, fewer GPU drains (−0.6 to −1.1 ms p50, bit-identical), phase-split 4x behind a switch; later: minimap panel mask and the refiner hook for Motion AI |
+| **v0.8-beta + pop-up guard** | v2.1.33, v2.1.34 (current) | Pop-up guard on by default, exclusive refiner mode (dissolve instead of a second warp); geometry of the live Motion AI engine on Mac |
+| v0.8-beta | v2.1.13 to v2.1.32 | Fade and exposure guard, fewer GPU drains (−0.6 to −1.1 ms p50, bit-identical), phase-split 4x behind a switch; later: minimap panel mask and the refiner hook for Motion AI |
 | v0.7-beta | v2.1.0 | Non-blocking admission, clean repeat at hard cuts, true midpoint times, side proof fixes the subtitle square |
 | v0.6-beta | v1.14.0 | Pass 3 on by default and 1.3 ms (p95 3.1 ms) cheaper than v0.5's; pair-local subtitle guard replaces the overlay lock |
 | v0.5-beta | v1.12.0 | Faster pipeline (fused upsample + warp, no CPU waits), occlusion only when proven, soft upsample and per-pixel overlay lock |
@@ -39,7 +40,54 @@ How the numbers are measured:
 | Synthetic HUD pixels wrong | 2.58 % | 7.6 % | **0.00 %** | **0.00 %** | **0.00 %** |
 | Live generated frame p50 / p95 | 22.4 / 26.0 ms | 9.0 / 11.7 ms (11.3 / 21.1 with 60 FPS recording) | not measured | not measured | **11.50 / 14.50 ms** (2026-11-30) |
 
-**Verdict:** Motion v0.8-beta is the shipping engine: the best quality on the reference clip, a fade and exposure guard, and 0.6 to 1.1 ms less p50 than v0.7 at bit-identical output. Motion AI (a Neural Engine refiner on top of Motion's own fields, see below) made frames faster than v0.8 in a live test, but stays an opt-in beta until it handles UI pop-ups as cleanly as v0.8.
+**Motion AI on top of the v0.8 geometry** (live: same session setup as the v0.8 row; quality: live 60 FPS gameplay recordings, stride 2, Y-PSNR):
+
+| | Motion v0.8 | **Motion AI (r7 LayeredMix)** |
+|---|---|---|
+| Live made frame p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
+| Live GPU time per made frame | 8.55 ms | **7.55 ms** |
+| Steady sections / key moments / regression windows | 31.97 / 26.10 / 25.65 dB | **32.12 / 26.59 / 26.04 dB** |
+| Pop-up box, guard on (mean / worst pair) | 25.01 / 19.53 dB | **26.23 / 20.07 dB** |
+
+**Verdict:** the v0.8 geometry with the pop-up guard is the front half of every live frame. In FramePortal on Mac (v2.1.33 and later) Motion AI is the only live engine: it beats v0.8 on quality and speed, pairs it cannot deliver in time are a plain dissolve, and since v2.1.34 the app falls back to native 30 FPS while macOS holds the Neural Engine. On iOS, and in this repository without a refiner, the geometry makes every frame by itself.
+
+---
+
+## FramePortal v2.1.34: Neural Engine contention guard (2026-12-01)
+
+App side only; `MotionFrameGen.swift` is unchanged by it.
+
+**Problem.** A live test right after v2.1.33 showed the Motion AI prediction at 5.3 / 5.6 ms (p50 / p95) instead of about 1.4 ms, and 203 of 214 pairs late, so nearly every made frame was a dissolve (a ghostly 60 FPS). The same binary had run at 1.4 ms half an hour earlier; offline runs reproduced it while macOS background services were busy on the Neural Engine. Not a code regression: the Neural Engine is shared.
+
+**Fix.**
+- **Detect:** when the late + busy share of the last 60 AI pairs (at least 30) is over 25 %, the Neural Engine counts as contended.
+- **While contended:** the app does not submit pairs at all; the real frame goes out at once (native 30 FPS). No dissolve, no wait on the engine, zero added latency.
+- **Probe:** one warm-up plus timed prediction every 15 native frames, on the Neural Engine queue, off the frame path, never shown. 3 probes in a row under 3.0 ms resume Motion AI; a re-entry within 900 pairs doubles the probe count (up to 12).
+- Logged on enter, recover and probes; one notice per session; a HUD tag while paused. Unit-tested as a pure state machine.
+
+---
+
+## FramePortal v2.1.33: Motion AI only, pop-up guard on by default (2026-11-30)
+
+### Pop-up guard
+
+**Problem.** Opening the map and panning it while info boxes fade in or out broke the box text into an 8 px mosaic, under both Motion v0.8 and Motion AI (shared geometry). The brightness under a fading box changes, so every raw match there is poor and the cheapest one is an unrelated look-alike far away.
+
+**Fix** (see [MOTION.md](MOTION.md#since-frameportal-v2133-pop-up-guard)): an outlier vector that fails the forward-backward check falls back to the zero or the camera vector, only on pairs whose field mostly follows the camera pan (gate 0.75; map pairs read 0.76 to 0.85, drives 0.28 to 0.76). The guarded selection is its own pipeline, so pairs under the gate run exactly the previous kernels.
+
+| Pop-up box PSNR, mean / worst pair | Guard off | **Guard on** |
+|---|---|---|
+| Motion v0.8 | 20.55 / 12.79 dB | **25.01 / 19.53 dB** |
+| Motion AI | 21.82 / 16.22 dB | **26.23 / 20.07 dB** |
+
+The regular quality suites (v0.8 and Motion AI) are unchanged. Timing against v2.1.32, 30 → 60 FPS, same-round median: p50 −0.42 / p95 +0.09 ms, inside the noise band.
+
+### Motion AI as the only live engine on Mac
+
+- The refiner hook gains `exclusive`: with it, the engine shows no warp of its own. Pairs the refiner does not deliver (late, error, busy, loading, unsupported, fade) are the plain dissolve (1 − t)·A + t·B; cuts and rejected pairs repeat A, as before.
+- A fade is one dissolve run, from its first fade pair to 8 pairs after its last: never AI and dissolve alternating. The fade hysteresis is a pure function (`aiFadeStep`) with its own test.
+- `fadeHeld(pair:)` and `repeated(pair:)` report held and repeated pairs, so the app can count them.
+- No refiner, or a non-exclusive one that declines: byte-identical to v0.8, as before.
 
 ---
 
@@ -58,7 +106,7 @@ A live PS5 stream over a long-distance internet route (Wi-Fi 5 GHz), walking thr
 | Repeated frames | | **0** |
 | Late fallbacks to v0.8 | | 2 of 4,596 pairs |
 
-Poles, wires, fences and the minimap stayed clean in the crops. Pop-up UI boxes (a map's info boxes) still break up on AI frames, so Motion v0.8 went back to being the default and Motion AI stays opt-in.
+Poles, wires, fences and the minimap stayed clean in the crops. Pop-up UI boxes (a map's info boxes) still broke up on AI frames (and on v0.8 frames: shared geometry). The pop-up guard fixed both, and Motion AI became the only live Mac engine in v2.1.33 (entry above).
 
 ### How it got there
 
@@ -69,6 +117,9 @@ Poles, wires, fences and the minimap stayed clean in the crops. Pop-up UI boxes 
 | LayeredMix model + Motion's midpoint geometry | Motion's final midpoint grid drives the AI warp; the model blends layers | Steadiness 31.60 dB vs v0.8 31.97 dB on the eval clip; made frame 11.77 / 12.91 ms vs v0.8 13.93 / 15.75 ms (30 → 60), 15.18 / 16.95 vs 22.97 / 26.58 ms (30 → 120) |
 | Speed pass | Anchored search first, one resolve + warp buffer, the pack reads the raw fields; Motion's warps deferred and committed only on a fallback | Live path vs v0.8: −0.38 / −0.36 ms (p50 / p95) at 30 → 60, −1.42 / −2.43 ms at 30 → 120, faster in every round |
 | Subtitle and fade handling | Subtitle hold pass on AI frames (opt in); a fade-guard pair keeps the next 8 pairs on v0.8 | Engine switches inside the fade windows: 25 → 6 |
+| Round 7 model gate (LayeredMix) | Every op on the Neural Engine; paced Neural Engine p95 2.1 ms | Made frame 8.4 ms p50 vs v0.8 11.0 ms in the gate run; the 4x mode fits |
+| Soft overlapped warp | The AI warp applied per 3×3 neighbour vector and blended with v0.8's tent, plus v0.8's border handling | Y steady / moments / windows 32.12 / 26.59 / 26.04 vs v0.8 31.97 / 26.10 / 25.65 dB |
+| Live path trim | Anchors committed first, resolve at the head of the warp buffer, raw-field pack | Live-paced chain, medians of 3 rounds: 30 → 60 12.86 / 14.95 vs v0.8 13.34 / 15.27 ms; 30 → 120 19.21 / 23.40 vs 19.50 / 25.62 ms, faster in every round |
 
 With no refiner set, Motion's output is byte-identical to v0.8 (60 and 120 FPS digests), and so is a forced fallback.
 

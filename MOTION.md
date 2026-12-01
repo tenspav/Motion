@@ -1,8 +1,8 @@
 # Motion FrameGen
 
-Motion is a real-time frame-generation engine for Apple silicon. It turns a 30 FPS game stream into 60 FPS by building one new frame between every two real frames. It is an alternative to Apple's built-in interpolator (`VTLowLatencyFrameInterpolation`), and it is currently in **beta**. It was built for low-latency PS5 Remote Play streaming and runs in the FramePortal app.
+Motion is a real-time frame-generation engine for Apple silicon. It turns a 30 FPS game stream into 60 FPS by building one new frame between every two real frames. It is an alternative to Apple's built-in interpolator (`VTLowLatencyFrameInterpolation`), and it is currently in **beta**. It was built for low-latency console Remote Play streaming and runs in the FramePortal app.
 
-**Current version: Motion v0.8-beta.** Motion is versioned separately from the app. It is FramePortal's default engine and stays `-beta` until it is visually clean enough for v1.0.
+**Current version: Motion geometry v0.8-beta, as shipped in FramePortal v2.1.34.** Motion is versioned separately from the app and stays `-beta` until it is visually clean enough for v1.0. In FramePortal on Mac the geometry is the front half of **Motion AI**: Motion makes the fields and the midpoint grid, and a small Neural Engine model (not in this repository) mixes the warped layers through the refiner hook described below. On iOS, and in any app that sets no refiner, this file makes every frame by itself.
 
 Engineering log and benchmark history: [MOTION_PROGRESS.md](MOTION_PROGRESS.md).
 
@@ -101,14 +101,28 @@ Per-stage GPU time on an M2 (1080p, v0.4 before the fused path):
 - **Fade and exposure guard (`MFG_FADE`):** see the switch table below. Pairs without a fade are bit-identical.
 - **Minimap panel mask (`MFG_PANEL`, on):** the lower-left panel box (x 30-450, y 820-1050 at 1080p, a typical minimap footprint) keeps the zero vector, with no moving override and no hole pull, while the previous pair saw at least 6 static-edge cells inside it. World shadows seen through a translucent panel then cross-fade instead of warping. Same PSNR on the bench clips, about +0.1 ms.
 
+### Since FramePortal v2.1.33: pop-up guard
+
+A pop-up box fading in or out over a panning map changes the brightness under it, so the raw match there pairs unrelated look-alikes far away, and the box broke up into an 8 px mosaic.
+- **Outlier fallback (`MFG_POPT` 0.001, `MFG_POPM` 1, `MFG_POPR` 20):** in `mfg_select`, a pixel whose best vector costs over the trigger, lies more than `MFG_POPR` guide px from both the zero and the camera vector, and fails the forward-backward check against the anchored fields (within 1 px + 5 %) takes the zero vector (static box text, cross-faded) or the camera vector (the map seen through the box), whichever matches better, within the cost margin `MFG_POPM`. A real mover passes the check; a look-alike paired by chance does not.
+- **Pair gate (`MFG_POPS` 0.75, `MFG_POPTOL` 4):** the guard runs only on pairs whose VideoToolbox field is mostly the camera pan (share of the sparse field within 4 guide px of the camera median). A map or menu panning as one picture reads 0.76 to 0.85; drives sit at 0.28 to 0.76. The share is computed on the CPU while the motion search runs.
+- **Own pipeline:** the guarded selection is a separately specialised `mfg_select`; pairs under the gate run exactly the unguarded kernels.
+- Measured on M2: pop-up box PSNR (mean / worst pair) 20.55 / 12.79 → 25.01 / 19.53 dB with Motion alone, 21.82 / 16.22 → 26.23 / 20.07 dB under Motion AI. The regular suites are unchanged, timing inside the noise band. `MFG_POPT=0` turns it off; `MFG_POPLOG=1` prints each pair's pan share.
+
 ### Refiner hook (Motion AI interface)
 
 The engine can hand every pair to an optional second engine, a **refiner**, through the `MotionPairRefiner` protocol (`refiner` property, nil by default). This is how FramePortal's Motion AI runs: a small model on the Neural Engine that refines Motion's own motion fields. The model and its weights are not part of this repository; only the interface is.
 
 - **What a refiner gets (`MotionRefineInputs`):** the pair's luma and chroma textures, its output planes (one per made frame), the VideoToolbox fields in both directions, the anchored fields, the guides, the static-HUD state, the subtitle-guard glyph mask and the phase of every made frame.
 - **Order of calls:** `begin` (take the pair or not), `encodeEarly` (optional, before the anchored search ends), `encode` (the pack, in the pair's command buffer), `attach`, `encodeMid` (Motion's final midpoint grid of each made frame), `encodeGlyph` (optional), then `refine(pair:deliver:)` or `cancel(made:)`.
-- **Per-pair fallback:** Motion's own warps go to a deferred command buffer that is committed only when the refiner declines, fails or is late. Motion's frame is always the fallback, and with no refiner set the engine output is byte-identical.
-- Motion's classify, hard-cut repeat, rejected pairs and fade guard decide first: a refiner only runs on a made pair. A fade-guard pair keeps the next 8 pairs on Motion (`MFG_AI_FADEHOLD`), so a fade runs on one path.
+- **Per-pair fallback:** Motion's own warps go to a deferred command buffer that is committed only when the refiner declines, fails or is late. With no refiner set (or one that declines every pair) the engine output is byte-identical; a test checks this.
+- **Exclusive refiner (`exclusive`, v2.1.33):** a refiner that returns `true` here becomes the only engine that warps. Every pair it does not deliver (declined, late, failed, a fade) is the plain dissolve (1 − t)·A + t·B, written by the same deferred buffer; cuts and rejected pairs still repeat A. This is how FramePortal runs Motion AI on Mac: one look, no switching between two engines' artefacts. `fadeHeld(pair:)` and `repeated(pair:)` are optional accounting calls.
+- Motion's classify, hard-cut repeat, rejected pairs and fade guard decide first: a refiner only runs on a made pair. A fade-guard pair keeps the next 8 pairs off the refiner (`MFG_AI_FADEHOLD`), so a fade runs on one path from start to end (`MotionInterpolator.aiFadeStep`, a pure function with its own test).
+
+**How FramePortal's Motion AI uses the hook** (the app side, not in this repository):
+- The pack runs right after the anchored fields, in parallel with Motion's own tail; the model (r7 LayeredMix, every op on the Neural Engine, zero-copy FP16 IOSurface tensors) predicts the layer mix; the resolve and a soft overlapped warp (OBMC over the 3×3 neighbour vectors, Motion's border handling) run on the GPU from Motion's final midpoint grid.
+- A pair whose AI frame is not done 6 ms after Motion's geometry decided becomes the dissolve.
+- **Neural Engine contention guard (v2.1.34):** when more than 25 % of the last 60 AI pairs were late or busy (macOS background work holding the Neural Engine stretched the prediction from about 1.4 ms to 5.3 / 5.6 ms), the app stops submitting pairs and shows the native 30 FPS frames, with no added latency. One probe prediction every 15 native frames, off the frame path, times the Neural Engine; 3 probes in a row under 3 ms resume Motion AI.
 
 ### Experimental: 120 FPS (4x mode)
 
@@ -154,6 +168,8 @@ If more than 30% of the picture is occluded or unmatched (a scene cut, for examp
 The live median is **9.0 ms vs 22.4 ms (about 2.5× faster)**. At 60 FPS the generated frame must be ready within about 16 ms. Apple misses that deadline more often (922 late frames in 3 minutes vs 1 for Motion), and every late frame is a missed refresh.
 
 ## Hardware comparison (MacBook Air M2, 1080p)
+
+This table is the first live A/B (Motion v0.1-beta vs Apple). Current numbers: Motion v0.8 made frames live in 11.50 / 14.50 ms and Motion AI in 11.10 / 13.70 ms (p50 / p95), see the [README](README.md#measured).
 
 | | Apple FrameGen | Motion FrameGen |
 |---|---|---|
@@ -229,7 +245,8 @@ These are environment variables for A/B benchmarks. The defaults are what ships.
 | `MFG_FXF` | 1 | Fade pair: the made frame is the clean cross-fade (1 − t)·A + t·B when an endpoint is flat (std under `MFG_FADEFLAT` 0.02), the zone correlation at zero motion is at least `MFG_FADEC` 0.90, or it is a still-picture fade. A hard cut still repeats A; a pair that would be rejected keeps the cross-fade. |
 | `MFG_FBLEND` | 1 | Fade pair that is warped: zones whose change departs from the common relation (a HUD fading in) blend toward the cross-fade, weight ramp `MFG_FADEB0` 0.25 to `MFG_FADEB1` 0.60 on \|Δlog contrast\| + 2·\|Δmean\|. |
 | `MFG_PANEL` | 1 | Minimap panel mask (see above). `0` turns it off. |
-| `MFG_AI_FADE` | hold | Refiner and the fade guard: `hold` keeps a fade-guard pair and the next `MFG_AI_FADEHOLD` (8) pairs on Motion; `ai` sends fade pairs to the refiner too (measured 5.9 dB below Motion's cross-fade on fade pairs); `0` decides per pair. |
+| `MFG_POPT` | 0.001 | Pop-up guard trigger cost (0 = off). `MFG_POPM` 1 (margin), `MFG_POPR` 20 (outlier distance, guide px), `MFG_POPS` 0.75 (pan-share gate), `MFG_POPTOL` 4 (guide px from the camera median), `MFG_POPLOG=1` prints the pan share per pair. |
+| `MFG_AI_FADE` | hold | Refiner and the fade guard: `hold` keeps a fade-guard pair and the next `MFG_AI_FADEHOLD` (8) pairs on Motion; `ai` sends fade pairs to the refiner too (measured 5.9 dB below Motion's cross-fade on fade pairs); `0` decides per pair. With an exclusive refiner the held pairs are one dissolve run. |
 | `MFG_AI_GLYPH` | 0 | Refiner: subtitle hold on refined frames (`1`), or with the previous pair's mask (`prev`). |
 | `MFG_AI_PACKWAIT`, `MFG_AI_PACKOWN`, `MFG_AI_PREPSPLIT`, `MFG_AITRACE` | 0 | Refiner profiling only: buffer splits and a per-pair milestone trace. |
 | `MFG_SRC`, `MFG_DUMPSRC` | | v0.8: load the shader source from a file / write it out (fast MSL iteration). `MFG_PSOINFO=1` prints max threads per pipeline. |

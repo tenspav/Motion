@@ -53,8 +53,22 @@ final class MotionTests: XCTestCase {
         func refine(pair: Int, deliver: @escaping @Sendable (Bool) -> Void) { deliver(false) }
     }
 
+    /// An exclusive refiner that declines every pair: the engine then shows the plain dissolve of A and B.
+    final class ExclusiveDecliningRefiner: MotionPairRefiner, @unchecked Sendable {
+        var exclusive: Bool { true }
+        func begin(pair: Int, device: MTLDevice, width: Int, height: Int, phases: Int, eligible: Bool) -> Bool { false }
+        func encode(_ cmd: MTLCommandBuffer, _ i: MotionRefineInputs) -> Bool { false }
+        func attach(_ cmd: MTLCommandBuffer, pair: Int) {}
+        func encodeMid(_ cmd: MTLCommandBuffer, phase: Int, mid: MTLTexture, last: Bool) {}
+        func cancel(made: Bool) {}
+        func refine(pair: Int, deliver: @escaping @Sendable (Bool) -> Void) { deliver(false) }
+    }
+
     /// Runs one pair through a fresh engine and returns the made frame's digest.
-    func run(refiner: MotionPairRefiner?) throws -> UInt64 {
+    func run(refiner: MotionPairRefiner?) throws -> UInt64 { Self.digest(try make(refiner: refiner)) }
+
+    /// Runs one pair through a fresh engine and returns the made frame.
+    func make(refiner: MotionPairRefiner?) throws -> CVPixelBuffer {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
         let m = try XCTUnwrap(MotionInterpolator(width: Self.w, height: Self.h))
         m.refiner = refiner
@@ -70,7 +84,7 @@ final class MotionTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetWidth(made), Self.w)
         XCTAssertEqual(CVPixelBufferGetHeight(made), Self.h)
         XCTAssertEqual(CVPixelBufferGetPixelFormatType(made), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-        return Self.digest(made)
+        return made
     }
 
     func testPanMakesAFrame() throws {
@@ -83,5 +97,33 @@ final class MotionTests: XCTestCase {
         let hooked = try run(refiner: r)
         XCTAssertGreaterThan(r.asked, 0, "the refiner was never asked")
         XCTAssertEqual(plain, hooked)
+    }
+
+    func testExclusiveRefinerFallbackIsDissolve() throws {
+        let made = try make(refiner: ExclusiveDecliningRefiner())
+        let a = Self.frame(dx: 0), b = Self.frame(dx: Self.shift)
+        for x in [a, b, made] { CVPixelBufferLockBaseAddress(x, .readOnly) }
+        defer { for x in [a, b, made] { CVPixelBufferUnlockBaseAddress(x, .readOnly) } }
+        func y(_ x: CVPixelBuffer) -> (UnsafePointer<UInt8>, Int) {
+            (UnsafePointer(CVPixelBufferGetBaseAddressOfPlane(x, 0)!.assumingMemoryBound(to: UInt8.self)), CVPixelBufferGetBytesPerRowOfPlane(x, 0))
+        }
+        let (ya, sa) = y(a), (yb, sb) = y(b), (ym, sm) = y(made)
+        var worst = 0
+        for r in 0..<Self.h { for c in 0..<Self.w {
+            let want = (Int(ya[r * sa + c]) + Int(yb[r * sb + c])) / 2
+            worst = max(worst, abs(Int(ym[r * sm + c]) - want))
+        } }
+        XCTAssertLessThanOrEqual(worst, 1, "made frame is not the 50/50 dissolve")
+    }
+
+    func testFadeHysteresis() {
+        // Default mode: a fade pair holds the refiner off for `holdN` more pairs.
+        var hold = 0, ok = true
+        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: true, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertTrue(ok)
+        XCTAssertTrue(MotionInterpolator.aiFadeStep(mode: "ai", fadePair: true, hold: 0, holdN: 2).refinerOK)
+        XCTAssertFalse(MotionInterpolator.aiFadeStep(mode: "0", fadePair: true, hold: 0, holdN: 2).refinerOK)
     }
 }
