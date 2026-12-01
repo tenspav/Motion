@@ -5,13 +5,15 @@ import QuartzCore
 import VideoToolbox
 import Motion
 
-// motion-bench: Motion vs Apple's VTLowLatencyFrameInterpolation on a real 30 FPS recording.
+// motion-bench: Motion AI vs Apple's VTLowLatencyFrameInterpolation on a real 30 FPS recording.
 //
 // Skip-one test: frames i and i+2 make a midpoint, which is scored against the real frame i+1. The gap is twice a
 // live 30 -> 60 step, so it is a harsh test with the same failure modes.
 //   Y-PSNR      whole picture (luma, video range)
 //   edge PSNR   strong-gradient pixels only: thin lines, poles, signs, silhouettes
 //   steady      PSNR of the frame-to-frame change of the error (low = shimmer / wobble)
+// Motion AI's outcome per pair is counted: AI frame, dissolve (late, busy, loading, fade) or repeat (cut).
+// Without a model (MotionAIModel.isBundled false and MFG_AI_MODEL unset) every made frame is a dissolve.
 //
 // usage: motion-bench CLIP.mp4 [--count N] [--start S] [--no-apple]
 
@@ -161,15 +163,18 @@ func nextFrame() -> CVPixelBuffer? { output.copyNextSampleBuffer().flatMap { CMS
 
 guard let first = nextFrame() else { print("no frames"); exit(1) }
 let W = CVPixelBufferGetWidth(first), H = CVPixelBufferGetHeight(first)
-guard let motion = MotionInterpolator(width: W, height: H) else { print("Motion unavailable on this device"); exit(1) }
+guard let motion = MotionAI(width: W, height: H) else { print("Motion AI unavailable on this device"); exit(1) }
+do { try MotionAI.loadModel() } catch { print("Motion AI model: \(error) (made frames will be dissolves)") }
 try motion.start()
+MotionAI.resetStats()
 let apple = useApple ? AppleInterpolator(width: W, height: H) : nil
-if useApple && apple == nil { print("Apple interpolator unavailable (it supports up to 1080p); running Motion only") }
+if useApple && apple == nil { print("Apple interpolator unavailable (it supports up to 1080p); running Motion AI only") }
 
 var window: [CVPixelBuffer] = [first]
 while window.count < 3, let f = nextFrame() { window.append(f) }
 var sBlend = Score(), sMotion = Score(), sApple = Score()
 var msMotion: [Double] = [], msApple: [Double] = []
+var outcomes: [String: Int] = [:]
 var i = 0
 while window.count == 3 && i < count {
     let (a, t, b) = (window[0], window[1], window[2])
@@ -183,6 +188,7 @@ while window.count == 3 && i < count {
         motion.interpolate(prev: a, cur: b, completion: done)
     }
     msMotion.append((CACurrentMediaTime() - t0) * 1000)
+    outcomes["\(motion.lastOutcome)", default: 0] += 1
     sMotion.add(made.map(luma) ?? blend, truth, edge)       // a skipped pair counts as the plain blend
 
     if let apple {
@@ -195,12 +201,14 @@ while window.count == 3 && i < count {
 }
 motion.end(); apple?.end()
 
-print("=== \(URL(fileURLWithPath: path).lastPathComponent): \(i) skip-one midpoints, \(W)x\(H), Motion \(MotionInterpolator.engineVersion) ===")
+print("=== \(URL(fileURLWithPath: path).lastPathComponent): \(i) skip-one midpoints, \(W)x\(H), Motion AI \(MotionAI.version) ===")
+print("model: \(MotionAI.modelStatus)\(motion.unavailableReason.map { " (\($0))" } ?? ""); pairs: " + outcomes.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+print("motion-ai: \(MotionAI.stats.summary)")
 print("               Y-PSNR    edge PSNR   steady      p50 ms   p95 ms")
 func row(_ name: String, _ s: Score, _ ms: [Double]) {
     let t = ms.isEmpty ? "      -        -" : String(format: "%7.2f  %7.2f", percentile(ms, 50), percentile(ms, 95))
     print(name.padding(toLength: 13, withPad: " ", startingAt: 0) + s.line + "  " + t)
 }
 row("50/50 blend", sBlend, [])
-row("Motion", sMotion, msMotion)
+row("Motion AI", sMotion, msMotion)
 if apple != nil { row("Apple", sApple, msApple) }

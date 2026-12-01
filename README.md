@@ -1,29 +1,30 @@
 <p align="center">
-  <img src="assets/icon.svg" width="140" alt="Motion icon">
+  <img src="assets/icon.svg" width="140" alt="Motion AI icon">
 </p>
 
-<h1 align="center">Motion</h1>
+<h1 align="center">Motion AI</h1>
 
 <p align="center">
-  <b>Real-time 30 → 60 FPS frame generation for Apple silicon, built for live game streaming.</b>
+  <b>Real-time 30 → 60 FPS frame generation for Apple silicon: Metal on the GPU, a small model on the Neural Engine.</b>
 </p>
 
 <p align="center">
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white">
   <img alt="platforms" src="https://img.shields.io/badge/platforms-macOS%2026%20%7C%20iOS%2026-lightgrey">
-  <img alt="engine" src="https://img.shields.io/badge/engine-Metal%20%2B%20VideoToolbox-orange">
-  <img alt="geometry" src="https://img.shields.io/badge/geometry-v0.8--beta-yellow">
-  <img alt="Motion AI" src="https://img.shields.io/badge/Motion%20AI-r7%20LayeredMix-blueviolet">
+  <img alt="stages" src="https://img.shields.io/badge/stages-Metal%20%2B%20Core%20ML-orange">
+  <img alt="Neural Engine" src="https://img.shields.io/badge/Neural%20Engine-LayeredMix-blueviolet">
+  <img alt="model" src="https://img.shields.io/badge/model-open--data%2C%20training%20in%20progress-yellow">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-blue">
 </p>
 
 <p align="center">
   <a href="#what-it-does">What it does</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#measured">Measured</a> ·
-  <a href="#milestones">Milestones</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#benchmark-it-yourself">Bench</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#latency-budget">Latency</a> ·
+  <a href="#guards">Guards</a> ·
+  <a href="#api">API</a> ·
+  <a href="#model">Model</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#datasets--credits">Credits</a>
 </p>
 
@@ -31,139 +32,103 @@
 
 ## What it does
 
-A game stream arrives at 30 frames per second. Motion draws a new frame between every two real ones, so the screen gets a fresh picture every 16.7 ms instead of every 33 ms. It works out how each part of the picture moved, then draws the picture halfway along that movement, in about 11 ms on a MacBook Air M2.
+A game stream arrives at 30 frames per second. Motion AI draws a new frame between every two real ones, so the screen gets a fresh picture every 16.7 ms instead of every 33 ms. Feed it two decoded frames and a phase; it gives back the made frame, in the same pixel format, in about 11 ms on a MacBook Air M2.
 
-It is the frame-generation engine of the FramePortal Remote Play client (current build **v2.1.34**), where it runs in two layers:
-
-| Layer | What it is | In this repo |
-|---|---|---|
-| **Motion geometry** (v0.8-beta) | Hardware motion search (VideoToolbox) plus Metal shaders: dense motion fields, per-pixel selection, static-HUD lock, subtitle, fade and pop-up guards, YCbCr warp. Hand-designed, no trained weights. | ✅ Full source, one Swift file |
-| **Motion AI** (r7 LayeredMix) | A small model on the **Neural Engine** that takes Motion's own fields and midpoint grid and decides how to mix the warped layers, then a soft overlapped warp on the GPU. FramePortal's only live engine on Mac since v2.1.33. | Interface only (`MotionPairRefiner`). The model is **not distributed** |
-
-Motion works on its own: with no refiner attached, it builds, runs and makes every frame by itself.
-
-- Works on the decoded frames as they are: 8-bit and 10-bit HDR bi-planar YCbCr (`420v`, `420f`, `x420`), no RGB round trip, no extra copy.
-- Never blocks the caller: a busy pair is refused at once (`trySubmit`), so a stream never waits on frame generation.
-- Hard scene cuts repeat the real frame instead of ghosting two scenes together.
+- Works on the decoded frames as they are: 8-bit and 10-bit HDR bi-planar YCbCr (`420v`, `420f`, `x420`), no RGB round trip, zero-copy model tensors.
+- Never blocks the caller: one pair at a time, a busy pair is refused at once.
+- Never shows a broken frame: a pair the AI cannot finish in time is a plain dissolve of the two real frames; a hard cut repeats the real frame.
 - Optional 30 → 120 FPS mode (three frames per pair) for 120 Hz displays.
 
-## How it works
+## Architecture
+
+Three stages per pair of real frames. Stages 1 and 3 run on the GPU (Metal), stage 2 on the Apple Neural Engine (Core ML).
 
 ```
  real frame A ──┐
-                ├─> 1. guides ─> 2. VideoToolbox motion search (A→B and B→A)
- real frame B ──┘                  │
-                                   ├─> 3. anchored dense fields + propagation              (Metal)
-                                   ├─> 4. splat to the midpoint, per-pixel select, grid fix (Metal)
-                                   │       guards: static HUD · subtitles · fades · pop-up boxes · cuts
-                                   │
-                                   ├─> 5a. Motion geometry: soft upsample + YCbCr warp      (Metal)  ─┐
-                                   └─> 5b. optional refiner (Motion AI):                              ├─> made frame
-                                           pack ─> Neural Engine ─> layered warp            (GPU)    ─┘
+                ├─> 1. motion-field stage                                    GPU (Metal)
+ real frame B ──┘      guides ─> VideoToolbox motion search (A→B, B→A)
+                       ─> anchored dense fields ─> midpoint splat / select / grid fix
+                       guards: static HUD · panel mask · subtitles · fades · pop-up boxes · cuts
+                         │                                  │
+                         │ candidate pack (8×8 cells)       │ midpoint grid per made frame
+                         ▼                                  │
+                    2. LayeredMix refiner                   │               Neural Engine (Core ML)
+                       per cell: two motion modes,          │
+                       per 4×4 subcell: layer mixture       │
+                         │                                  ▼
+                         └──────────────> 3. soft OBMC compose               GPU (Metal)
+                                             ─> made frame (t = 0.5, or 0.25 / 0.5 / 0.75)
 ```
 
-1. **Guides.** Small luma guides of both frames, built on the GPU.
-2. **Find the motion.** The hardware motion estimator measures how 16×16 blocks moved, in both directions, while the GPU prepares the next steps in parallel.
-3. **Refine it.** Metal shaders build dense anchored fields at 4 px, check them forwards and backwards, and keep each object on its own motion.
-4. **Decide per pixel.** The fields are splatted to the midpoint and each pixel picks its best vector. Guards step in where motion search is known to fail:
-   - **Static HUD:** minimap, icons and prompts are learned over time and locked in place.
-   - **Subtitles:** glyphs in the lower band are never torn by world motion.
-   - **Fades and exposure changes:** a clean cross-fade, or a search redone on brightness-matched guides.
-   - **Pop-up boxes over a panning map:** outlier vectors fall back to the zero or camera vector (on by default).
-   - **Hard cuts:** the real frame is repeated.
-5. **Draw the frame.** Both real frames are warped halfway and blended; areas visible in only one frame use that frame. When a refiner is attached, the refiner draws it from the same fields instead.
-
-The shader-by-shader design is in [MOTION.md](MOTION.md). Every experiment, with its numbers, is in [MOTION_PROGRESS.md](MOTION_PROGRESS.md).
-
-## Measured
-
-All numbers are measured on a **MacBook Air M2** at 1080p. Clips are gameplay recordings captured for testing, named by what they show.
-
-### Live stream: Motion AI vs Motion geometry alone
-
-A live 1080p console stream over a long-distance internet route (Wi-Fi 5 GHz), an open-world walk, same session setup (2026-11-30):
-
-| | Motion v0.8 (geometry alone) | **Motion AI** |
+| Stage | Runs on | What it does |
 |---|---|---|
-| ⚡ Made frame, p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
-| 🖥️ GPU time per made frame | 8.55 ms | **7.55 ms** |
-| 🔁 Repeated frames | | **0** |
-| ⏱️ AI frames that came late | | 2 of 4,596 pairs |
+| **1. Motion field** | GPU + VideoToolbox motion estimator | Half-res luma guides, hardware block motion in both directions, dense anchored fields at 4 px, forward-backward checks, a splat to the midpoint and a per-pixel choice. Decides the pair: made, hard cut, unreliable, fade. Writes the midpoint grid every made frame is drawn along. |
+| **2. LayeredMix refiner** | Neural Engine | A pack of the stage's candidates (pooled luma, 12 candidate vectors, their match evidence) goes to a small model. It picks two motion modes per 8×8 cell and a per-4×4 mixture of the warped layers, the unwarped blend and a detail term. A warm-up prediction keeps the Neural Engine awake. |
+| **3. Soft OBMC compose** | GPU | Per pixel, the 3×3 midpoint-grid cells around it merge into up to three entries (overlapped block motion compensation). Each entry is warped with the model's mixture and the results are blended by how well they match. Cells are sorted beforehand, so coherent cells take a single-entry path and only cells near the frame edge pay for the edge handling. |
 
-### Picture quality: Motion AI vs Motion v0.8
+The prediction starts as soon as the pack is done, and the stage-3 preparation of each phase runs as soon as its grid is ready, so the Neural Engine and the GPU work in parallel. Every tensor is an IOSurface seen by Core ML as an `MLMultiArray` and by Metal as a texture: nothing is copied. The design notes are in [MOTION.md](MOTION.md); the milestones in [MOTION_PROGRESS.md](MOTION_PROGRESS.md).
 
-Live 60 FPS recordings (a city drive and others) in which real and made frames alternate. Real frames k and k + 2 make a midpoint scored against the real frame k + 1: a 66.7 ms gap, twice the live step, so this is a harsh test. Y-PSNR, higher is better.
+## Latency budget
 
-| | Steady sections | Key moments | Regression windows |
-|---|---|---|---|
-| Motion v0.8 | 31.97 dB | 26.10 dB | 25.65 dB |
-| **Motion AI** | **32.12 dB** | **26.59 dB** | **26.04 dB** |
+Measured on a MacBook Air M2 at 1080p with the internal reference model (see [Model](#model) and the sources under [Benchmarks](#benchmarks)):
 
-Offline made-frame time on the same machine, live-paced chain, medians of 3 rounds (p50 / p95):
+| Step | Budget / measured |
+|---|---|
+| ⚡ Made frame, live, p50 / p95 | **11.10 / 13.70 ms** [1] · 11.4 / 13.5 ms typical [2] |
+| 🧠 Neural Engine prediction, p50 / p95 | **1.1 / 1.5 ms** [2] (0.8 / 1.4 ms in another session [3]) |
+| ⏱️ Deadline for the AI frame | 6 ms after stage 1 has decided the pair (12 ms at 30 → 120); after that the pair is a dissolve |
+| 🖥️ GPU time per made frame | **7.55 ms** [1] |
+| 🎯 Frame slot at 60 FPS | 16.7 ms |
 
-| | Motion v0.8 | **Motion AI** |
+The made-frame time runs from the second real frame to the finished made frame. A late AI frame never delays the stream: the dissolve of the two real frames goes out instead.
+
+## Guards
+
+| Guard | When | What the viewer gets |
 |---|---|---|
-| 30 → 60 FPS | 13.34 / 15.27 ms | **12.86 / 14.95 ms** |
-| 30 → 120 FPS | 19.50 / 25.62 ms | **19.21 / 23.40 ms** |
+| **Dissolve** | The AI frame is not done 6 ms after stage 1 decided the pair (12 ms at 4x), the model is still loading, the refiner is still busy with a late pair, or the pair is a fade | The plain dissolve (1 − t)·A + t·B of the two real frames: no second engine, no half-finished frame |
+| **Hard cut / unreliable pair** | Stage 1 sees a scene cut, or more than 30 % of the picture has no reliable match | The first real frame, repeated |
+| **Fade and exposure** | Brightness changes across the frame | The pair and the next 8 pairs stay on the dissolve path, so a fade is one smooth cross-fade |
+| **Pop-up boxes** | A box fades in or out over a panning map or menu | Stage 1 puts outlier vectors that fail the forward-backward check back on the zero or camera vector |
+| **Static HUD, panel, subtitles** | Minimaps, icons, prompts, subtitle text | Stage 1 keeps them on the zero vector or blends them in place; the compose reads that through the midpoint grid |
+| **Neural Engine contention** | More than 25 % of the last 60 AI pairs were late or found the refiner busy | `shouldShowNative()` returns true: show the real frames only (no dissolves, no added latency). A probe prediction every 15 native frames, off the frame path, times the Neural Engine; 3 probes in a row under 3 ms resume Motion AI |
+| **No usable model** | No model, a model without the expected outputs, or a frame size the model was not exported for | `unavailableReason` says why; pairs dissolve meanwhile, so show native frames |
 
-### Pop-up guard (on by default since FramePortal v2.1.33)
+Why the contention guard exists: macOS background work can hold the Neural Engine for minutes. In one live session the prediction went from about 1.4 ms to 5.3 / 5.6 ms (p50 / p95) and 203 of 214 pairs missed their deadline [4].
 
-Info boxes fading in over a panning map broke up into an 8 px mosaic in both engines. PSNR inside the box, mean / worst pair:
+## API
 
-| | Guard off | **Guard on** |
-|---|---|---|
-| Motion v0.8 | 20.55 / 12.79 dB | **25.01 / 19.53 dB** |
-| Motion AI | 21.82 / 16.22 dB | **26.23 / 20.07 dB** |
+```swift
+import Motion
 
-The guard only runs on pairs whose motion field mostly follows one camera pan (a map or menu scrolling as one picture). The regular quality suites are unchanged, and the made-frame time stayed inside the run-to-run noise band (30 → 60 FPS, p50 −0.42 / p95 +0.09 ms).
+guard let motion = MotionAI(width: 1920, height: 1080) else { return }   // nil: no Metal device or bad size
+try motion.start()                       // starts motion estimation and the background model load
 
-### Motion geometry vs Apple's interpolator
+// For each new decoded frame `cur`, with the previous one in `prev`:
+if motion.shouldShowNative() {
+    // The Neural Engine is busy with system work: show `cur` as is, submit nothing.
+} else {
+    motion.frame(prev: prev, cur: cur, phase: 0.5) { made, error in
+        // `made` is the frame halfway between prev and cur, in the same pixel format.
+        // motion.lastOutcome: .ai, .dissolve or .repeated. MotionAI.isBusy(error): the previous pair is still running.
+    }
+}
 
-Against `VTLowLatencyFrameInterpolation` on a 1080p30 HDR city-drive recording (frames 1 and 3 rebuild frame 2):
+if let why = motion.unavailableReason { print("Motion AI off: \(why)") }   // e.g. no model bundled yet
+motion.end()
+```
 
-| | Motion v0.8 | Apple |
-|---|---|---|
-| ⚡ Made frame p50 / p95 (offline) | **12.7 / 15.4 ms** | 14.8 / 16.7 ms |
-| 🖼️ Overall picture (Y-PSNR) | **29.43 dB** | 28.17 dB |
-| 📏 Thin edges (edge PSNR) | **26.72 dB** | 26.61 dB |
-| 🎞️ Steadiness, frame to frame | **25.81 dB** | 24.72 dB |
-| 🧠 Neural Engine | 0 % | not documented |
+- `MotionAI(width:height:rate:)`: `.x2` (one frame per pair, t = 0.5) or `.x4` (t = 0.25, 0.5, 0.75 for 120 Hz).
+- `frame(prev:cur:phase:completion:)`: one made frame at a phase the rate makes. `interpolate(prev:cur:completion:)` is t = 0.5; `interpolate4(prev:cur:completion:)` returns all three 4x frames in order from one pair's work.
+- `shouldShowNative()`: call once per real frame before submitting (the Neural Engine contention guard).
+- `MotionAI.stats`: AI pairs, held pairs by reason, Neural Engine p50 / p95. `MotionAILog.handler` receives the engine's log lines.
+- `MotionAI.loadModel()` loads the model now (blocking); otherwise the first pair starts the load and pairs dissolve until it is ready.
 
-## Milestones
-
-> **v0.8-beta, Motion geometry (2026-11-24).** Fade and exposure guard (tunnel exit 36.16 → 40.22 dB, map close 36.83 → 41.93 dB), 0.6 to 1.1 ms faster p50 at bit-identical output, then the minimap panel mask and the `MotionPairRefiner` hook.
-
-> **Motion AI r7 LayeredMix (2026-11-29 → 11-30).** A Neural Engine model on Motion's own fields and midpoint grid. It passed its M2 timing gate with every op on the Neural Engine, beat v0.8 on quality (steady 31.97 → 32.12 dB), then on speed in a live stream (p95 14.50 → 13.70 ms, GPU 8.55 → 7.55 ms).
-
-> **Motion AI only + pop-up guard (FramePortal v2.1.33, 2026-11-30).** Motion AI becomes the single live engine on Mac. A pair it does not deliver in time (late, busy, a fade) is a plain dissolve of the two real frames instead of a second engine's warp; cuts still repeat the real frame. The pop-up guard is on by default (box worst pair 12.79 → 19.53 dB on v0.8, 16.22 → 20.07 dB on Motion AI).
-
-> **Neural Engine contention guard (FramePortal v2.1.34, 2026-12-01).** When macOS background work holds the Neural Engine, the prediction stretched from about 1.4 ms to 5.3 / 5.6 ms (p50 / p95) and 203 of 214 pairs missed their deadline. FramePortal now shows the native 30 FPS frames when more than 25 % of recent AI pairs are late, times a probe prediction every 15 native frames off the frame path, and resumes Motion AI after 3 probes in a row under 3 ms. No added latency, and no minutes of ghostly dissolves while the Neural Engine is busy.
-
-Full changelog:
-
-| Version | Date | Highlights |
-|---|---|---|
-| **FramePortal v2.1.34** | 2026-12-01 | Neural Engine contention guard (in the app's Motion AI integration; the geometry engine is unchanged) |
-| **FramePortal v2.1.33** | 2026-11-30 | Pop-up guard on by default; exclusive refiner mode (dissolve instead of a second warp); fade hysteresis as a pure, tested step |
-| **Motion AI r7** | 2026-11-30 | Live: 11.10 / 13.70 ms vs v0.8 11.50 / 14.50 ms, GPU 7.55 vs 8.55 ms, 0 repeats |
-| v0.8-beta (update) | 2026-11-29 | `MotionPairRefiner` hook (no refiner: byte-identical), minimap panel mask, `swift test` smoke tests |
-| v0.8-beta | 2026-11-24 | Fade / exposure guard, fewer GPU drains, 120 FPS phase split |
-| v0.7-beta | 2026-11-24 | Never-blocking `trySubmit`, clean repeat at hard cuts, subtitle side proof, canonical 10-bit `x420` |
-| v0.6-beta | 2026-11-24 | Soft upsample, frame-edge fade and subtitle guard on by default; experimental 120 FPS |
-| v0.5-beta | 2026-11-23 | Fused upsample + warp, no CPU waits, proven occlusion only |
-| v0.4-beta | 2026-11-23 | Clean frame borders, static HUD locked in place; first public release |
-| v0.1 to v0.3 | 2026-11-23 | VideoToolbox motion + per-pixel selection, 5×5 match window, dense anchored fields |
-
-**Still open:** a soft mosaic on very large close-range motion (close to what two endpoint frames can tell), halos around fast cars, see-through layers over fast motion, very thin fast poles.
-
-## Quick start
-
-**Requirements:** an Apple silicon Mac with macOS 26 or an iPhone / iPad with iOS 26, and Xcode 26 (Swift 6). Frames must be IOSurface-backed, Metal-compatible bi-planar YCbCr `CVPixelBuffer`s, which is what video decoders give you.
+Frames must be IOSurface-backed, Metal-compatible bi-planar YCbCr `CVPixelBuffer`s, which is what video decoders give you. The completion runs on a Metal callback queue; keep `prev` and `cur` alive until it fires.
 
 Add the package:
 
 ```swift
-// Package.swift
 dependencies: [
     .package(url: "https://github.com/tenspav/Motion", branch: "main"),
 ],
@@ -172,55 +137,91 @@ targets: [
 ]
 ```
 
-or copy [`Sources/Motion/MotionFrameGen.swift`](Sources/Motion/MotionFrameGen.swift) into your project: the engine is that one file.
+**Requirements:** an Apple silicon Mac with macOS 26 or an iPhone / iPad with iOS 26, Xcode 26 (Swift 6).
 
-```swift
-import Motion
+## Model
 
-guard let motion = MotionInterpolator(width: 1920, height: 1080) else { return }   // nil: no Metal device
-try motion.start()
+Motion AI loads `Sources/Motion/Resources/MotionAI-LayeredMix-open.mlpackage` (a SwiftPM resource) and compiles it on first use; the compiled model is cached in the user's Caches folder. `MFG_AI_MODEL=/path/to/model.mlpackage` overrides it for experiments.
 
-// For each new decoded frame `cur`, with the previous one in `prev`:
-let admission = motion.trySubmit(prev: prev, cur: cur) { made, error in
-    // `made` is the frame halfway between prev and cur, in the same pixel format.
-    // At a hard scene cut it is a clean copy of prev (see motion.lastOutcome).
-    // Show it halfway between the two real frames' times.
-}
-if admission == .busy {
-    // The previous pair is still running: show the real frame and try again with the next one.
-}
+> **Clean open-data model: training in progress.** The package does not ship a model yet (`MotionAIModel.isBundled` is false), so `MotionAI` dissolves every pair and reports why, and the tests that need the model are skipped.
+>
+> TODO(model): add `MotionAI-LayeredMix-open.mlpackage`, its training data list, its license and its measured numbers.
 
-motion.end()
-```
+The engine binds this contract (`layered-mix-v1`). Every tensor is Float16 with shape `[1, C, H, W]`, H × W = frame size / 8 (135 × 240 for 1920 × 1080; the model only takes frames of exactly 8 × its raster):
 
-The completion runs on a Metal callback queue; keep `prev` and `cur` alive until it fires. `interpolate(prev:cur:completion:)` does the same but reports busy as an error, and `interpolate4(prev:cur:completion:)` makes the three 30 → 120 FPS frames.
+| Input | C | Contents |
+|---|---|---|
+| `luma` | 16 | Per 8×8 cell, the mean luma (normalized code values: 8-bit / 255, 10-bit / 1023) of its eight 2×4 bins: A in 0-7, B in 8-15 |
+| `vectors` | 24 | 12 candidate vectors (x, y) in full-res px / 512, zero when invalid: channels 2k, 2k + 1. k 0-5 = A → B, 6-11 = B → A; within each, the motion-estimation field at the cell, its left, right, up and down neighbours, then the anchored field |
+| `evidence` | 28 | 0-11: per candidate, the \|A − B\| luma match at its two endpoints (1 when invalid); 12-23: per candidate, valid (1) or not (0); 24: mean \|A − B\| of the 8 bins; 25-27: host guide (zero) |
 
-### Plugging in your own refiner
+| Output | C | Contents |
+|---|---|---|
+| `mode0_logits` | 12 | Per cell, a score per candidate; the best valid one per direction is the primary motion |
+| `mode1_logits` | 12 | Per cell, a score per candidate; the best valid one more than 2 px from the primary is the secondary motion |
+| `mix4` | 20 | Per 4×4 subcell s (TL, TR, BL, BR): channels 5s + k, k = weights of A primary, B primary, A secondary, B secondary, unwarped blend |
+| `detail4` | 4 | Per subcell s: a detail term in 10-bit code units, scaled by 4t(1 − t) and clamped to the taps' range |
+| `protection4` | 12 | Per subcell s: channels 3s + k (bound by the engine; the compose does not apply it) |
 
-`motion.refiner` takes any `MotionPairRefiner`. It receives the pair's textures, Motion's VideoToolbox and anchored fields, the static-HUD state, the subtitle mask and Motion's final midpoint grid, and writes the made frame itself. Return `false` from `begin` to leave a pair to Motion. Set `exclusive` to `true` to have Motion show a plain dissolve instead of its own warp on the pairs your refiner does not deliver. The call order and every input are documented in [MOTION.md](MOTION.md#refiner-hook-motion-ai-interface).
+Compute units: `cpuAndNeuralEngine`. Every op must run on the Neural Engine to meet the budget.
 
-## Benchmark it yourself
+## Benchmarks
+
+All numbers below were measured on a **MacBook Air M2** at 1080p, with the **internal reference model** that the open-data model replaces; they will be re-measured with the open-data model. The baseline column is stage 1 drawing the frame with its own hand-tuned warp (no refiner). The source of each number is the internal progress log, entry given in brackets.
+
+> TODO(model): re-measure every table with `MotionAI-LayeredMix-open` and update.
+
+**Live stream** (a 1080p console stream over a long-distance internet route, Wi-Fi 5 GHz, open-world walk) [1]:
+
+| | Hand-tuned warp | **Motion AI** |
+|---|---|---|
+| ⚡ Made frame, p50 / p95 | 11.50 / 14.50 ms | **11.10 / 13.70 ms** |
+| 🖥️ GPU time per made frame | 8.55 ms | **7.55 ms** |
+| 🔁 Repeated frames | | **0** |
+| ⏱️ AI frames that came late | | 2 of 4,596 pairs |
+
+A later live session (camera and map) [2]: 3,445 AI pairs, 76 held (73 fades, 2 while loading, 1 late), Neural Engine 1.1 / 1.5 ms, made frame 11.4 / 13.5 ms typical, contention guard never engaged.
+
+**Picture quality** (live 60 FPS recordings; real frames k and k + 2 make a midpoint scored against real frame k + 1, a 66.7 ms gap, twice the live step; Y-PSNR, higher is better) [5]:
+
+| | Steady sections | Key moments | Regression windows |
+|---|---|---|---|
+| Hand-tuned warp | 31.97 dB | 26.10 dB | 25.65 dB |
+| **Motion AI** | **32.12 dB** | **26.59 dB** | **26.04 dB** |
+
+**Offline made-frame time**, live-paced chain, medians of 3 rounds, p50 / p95 [6]:
+
+| | Hand-tuned warp | **Motion AI** |
+|---|---|---|
+| 30 → 60 FPS | 13.34 / 15.27 ms | **12.86 / 14.95 ms** |
+| 30 → 120 FPS | 19.50 / 25.62 ms | **19.21 / 23.40 ms** |
+
+**Neural Engine gate** (the model architecture before training, paced like a live stream) [7]: every op on the Neural Engine, paced prediction p95 2.1 ms. A warm-up prediction at pack time later brought the paced p50 from 2.0 to 1.7 ms [8].
+
+Sources (internal progress log): [1] 2026-11-30 16:25 · [2] 2026-12-01 09:35 · [3] 2026-12-01 08:05 · [4] 2026-11-30 23:55 · [5] 2026-11-30 06:45 and 07:35 · [6] 2026-11-30, live chain faster in every round · [7] 2026-11-29 21:29 · [8] 2026-11-30 02:52.
+
+Run it yourself:
 
 ```bash
 swift build -c release
-swift run -c release motion-bench your-clip.mp4 --count 300   # any 30 FPS recording up to 1080p
-swift run -c release motion-bench your-clip.mp4 --no-apple    # time Motion only
-swift test                                                    # GPU smoke tests
+swift run -c release motion-bench your-clip.mp4 --count 300   # any 30 FPS recording; the AI path needs 1080p
+swift run -c release motion-bench your-clip.mp4 --no-apple    # Motion AI only
+swift test
 ```
 
-`motion-bench` rebuilds every frame i + 1 from frames i and i + 2, scores it (Y-PSNR, edge PSNR, steadiness) and times it, next to Apple's interpolator. The tests check a synthetic pan, that a declining refiner leaves the output byte-identical, that an exclusive refiner's skipped pair is the 50/50 dissolve, and the fade hysteresis. Tuning switches for A/B runs are environment variables, listed in [MOTION.md](MOTION.md#tuning-switches) (for example `MFG_POPT=0` turns the pop-up guard off).
+`motion-bench` rebuilds every frame i + 1 from frames i and i + 2, scores it (Y-PSNR, edge PSNR, steadiness), times it, counts each pair's outcome (AI, dissolve, repeat) and runs Apple's `VTLowLatencyFrameInterpolation` next to it. Without a model every made frame is a dissolve, and the bench says so.
 
 ## Datasets & Credits
 
-**Motion geometry (this repository)** is hand-designed: classic motion estimation plus Metal shaders, with no trained weights. Its numbers come from gameplay recordings of console streams captured for testing (named here by what they show, such as "city drive" and "open-world walk") and from a synthetic scene generated in code. None of this footage is included; game footage belongs to its publishers.
+> **Clean open-data model: training in progress.**
+>
+> TODO(credits): list the open datasets the model is trained and evaluated on, with their licenses and citations.
 
-**Motion AI (not in this repository)** was trained and evaluated on:
-- Gameplay recordings captured for testing, the same kind of footage as above (not included).
-- Test streams from **Xiph.org Video Test Media** ([media.xiph.org/video/derf](https://media.xiph.org/video/derf/)). Thanks to Xiph.org and the content owners.
-- Test streams from the **UVG dataset** (Ultra Video Group, Tampere University; [ultravideo.fi](https://ultravideo.fi/dataset.html)), licensed CC BY-NC. Credit: A. Mercat, M. Viitanen and J. Vanne, "UVG dataset: 50/120fps 4K sequences for video codec analysis and development", ACM MMSys 2020. Because of the non-commercial license, no UVG footage and nothing trained on it is distributed here.
+- The numbers above come from gameplay recordings of console streams captured for testing (named by what they show, such as "city drive" and "open-world walk"). None of this footage is included; game footage belongs to its publishers.
+- The block motion search is Apple's VideoToolbox motion estimator, and the model runs through Apple's Core ML. Everything else is Metal and Swift in this repository.
 
-The block motion search is Apple's VideoToolbox motion estimator; everything else is Metal and Swift in this repository. This section is updated whenever footage used for benchmarks or training changes.
+This section is updated whenever footage used for benchmarks or training changes.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The Motion AI model and its weights are not part of this repository and are not distributed.
+MIT for the code. See [LICENSE](LICENSE). TODO(model): the model's license is stated here when it ships.

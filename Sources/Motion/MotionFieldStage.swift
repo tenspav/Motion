@@ -4,7 +4,11 @@ import VideoToolbox
 import Metal
 import QuartzCore
 
-/// Motion: real-time 30 -> 60 FPS frame generation on Apple silicon (an alternative to VTLowLatencyFrameInterpolation):
+/// Motion AI, stage 1: the motion-field stage on the GPU. Builds the pair's fields, the per-cell midpoint grid every
+/// made frame is warped along, and the pair decisions (hard cut, unreliable pair, fade guard, pop-up guard). With the
+/// LayeredMix refiner attached (`MotionAI`), stages 2 and 3 (Neural Engine refiner, soft OBMC compose) make the frame;
+/// a pair they do not deliver is a plain dissolve of A and B. The stage's own compose path (no refiner) is kept for
+/// tests and measurements:
 ///   half-res 8-bit luma guides (Metal) -> VTMotionEstimationSession 16×16 multi-pass, both directions (concurrent)
 ///   -> per-pixel candidate selection at guide resolution (19 candidates: 3×3 blocks of each field + zero, 5-tap SAD
 ///      on the guides, zero-vector bias = static HUD stays put) -> full-res warp of the decoded YCbCr planes
@@ -14,7 +18,7 @@ import QuartzCore
 /// Vector convention (measured 2026-11-23, synthetic pan): motion(of: B, comparedTo: A) = v in guide pixels with
 /// B(p) ≈ A(p + v); a static HUD box reads 0.
 @available(macOS 26.0, iOS 26.0, *)
-public final class MotionInterpolator: @unchecked Sendable {
+final class MotionFieldStage: @unchecked Sendable {
     /// Frame size in pixels (this file is self-contained: no dependency outside Apple's frameworks).
     public struct Size: Equatable, Sendable, CustomStringConvertible {
         public var width: Int, height: Int
@@ -22,15 +26,15 @@ public final class MotionInterpolator: @unchecked Sendable {
         public var description: String { "\(width)x\(height)" }
     }
 
-    /// Engine revision (bench header, A/B notes).
-    public static let engineVersion = "0.8-beta"
+    /// Stage revision (bench header).
+    public static let engineVersion = MotionAIVersion.current
     let size: Size
     let guide: Size
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let psoSelectPop: MTLComputePipelineState?
     private let psoGuide, psoNeg, psoSelect, psoAnchor, psoAnchorProp, psoSplat, psoUpsample, psoSmooth, psoRefine, psoWarpY, psoWarpC, psoEma, psoUpwarp, psoGridFix, psoGSeed, psoGFinal, psoUpwarpNG, psoGArgs: MTLComputePipelineState
-    /// v0.8: the anchored search and the subtitle seeds split around the motion search (MFG_PRE); 4x splat of all
+    /// The anchored search and the subtitle seeds split around the motion search (MFG_PRE); 4x splat of all
     /// three phases in one traversal (MFG_SPLAT3).
     private let psoAnchorPre, psoAnchorPost, psoGSeedPre, psoGSeedPost: MTLComputePipelineState
     private let psoSplat3: MTLComputePipelineState?
@@ -43,8 +47,8 @@ public final class MotionInterpolator: @unchecked Sendable {
     private let aPre: [MTLBuffer], gFlag: MTLBuffer, hudAny: MTLBuffer
     /// 4x phase split (MFG_PHASE): per phase, its own midpoint grid and grid-fix scratch.
     private var gridMid4: [MTLTexture] = [], gridFix4: [MTLTexture] = []
-    /// 4x with the refiner (Motion AI): the t = 0.25 / 0.75 phases' own P3_HUDPX scratch, so the three v0.8 warps can
-    /// run after all three selections (the deferred fallback warp buffer).
+    /// 4x with the refiner (Motion AI): the t = 0.25 / 0.75 phases' own P3_HUDPX scratch, so the three stage warps can
+    /// run after all three selections (the deferred warp buffer).
     private var gridAlt4: [MTLTexture] = []
     private var cache: CVMetalTextureCache?
     private let session: VTMotionEstimationSession
@@ -166,7 +170,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// Field cell size in guide px for the anchored fields and the midpoint selection (MFG_GRID, 1 to 4, default 4: the context-ringed
     /// matching window keeps quality equal to grid 2 at a third of the cost); mfg_upsample brings it back to guide px.
     nonisolated(unsafe) static var grid = max(1, min(4, Int(ProcessInfo.processInfo.environment["MFG_GRID"] ?? "4") ?? 4))
-    /// v0.5 quality changes, a bit mask (MFG_P2, default 85; MFG_V04=1 = none, the v0.4 output). Bits:
+    /// Quality changes, a bit mask (MFG_P2, default 85; MFG_V04=1 = none, the earliest output). Bits:
     /// 1 occlusion only when proven (MFG_OCC), 2 bilinear fade cost in the upsample (MFG_UPZ, off: blurs object edges on the synthetic bench), 4 bilinear vector
     /// candidate and one-sided cells reconsidered per pixel (MFG_UPSIDE), 8 unique-match margin for splat overrides
     /// (MFG_MARGIN, off: measured worse), 16 parabolic sub-pixel fit (MFG_SUBPIX), 64 1-ring pull for poor midpoint
@@ -188,9 +192,9 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// Upsample and warp in one pass (MFG_FUSE=0: the staged upsample -> field texture -> warp path, which the debug
     /// views, MFG_REFINE and MFG_SMOOTH always use). Same output either way.
     nonisolated(unsafe) static var fuse = ProcessInfo.processInfo.environment["MFG_FUSE"] != "0"
-    /// Pass 3 (v0.5) and v0.6 picture fixes, a bit mask (MFG_P3; MFG_V04=1 or MFG_P3=0 = the v0.5 Pass 2 output).
-    /// Bits: 1 soft upsample (MFG_SOFT), 2 pair-local subtitle guard (MFG_GLYPH, v0.6; replaces v0.5's overlay lock),
-    /// 4 frame-edge fix (MFG_EDGE), 8 shadow-over-road zero-mean retry (MFG_SHADOW, v0.6; replaces v0.5's MFG_CMATCH),
+    /// Pass 3 picture fixes, a bit mask (MFG_P3; MFG_V04=1 or MFG_P3=0 = the Pass 2 output).
+    /// Bits: 1 soft upsample (MFG_SOFT), 2 pair-local subtitle guard (MFG_GLYPH; replaces an earlier overlay lock),
+    /// 4 frame-edge fix (MFG_EDGE), 8 shadow-over-road zero-mean retry (MFG_SHADOW; replaces an earlier MFG_CMATCH),
     /// 32 static-HUD cells offer their moving vector (MFG_HUDPX). Fused path only.
     nonisolated(unsafe) static var p3: Int32 = {
         let e = ProcessInfo.processInfo.environment
@@ -212,14 +216,14 @@ public final class MotionInterpolator: @unchecked Sendable {
         return p.count == 2 && p[0] < p[1] ? SIMD2(max(0, p[0]), min(1, p[1])) : SIMD2(0.70, 0.98)
     }()
 
-    /// v0.7 side proof (on; MFG_PROOF=0 off): a one-sided cell keeps the cost of its own vector, and the 1-ring pull does not
+    /// Side proof (on; MFG_PROOF=0 off): a one-sided cell keeps the cost of its own vector, and the 1-ring pull does not
     /// hand a proven one-sided cell a vector without proof.
     nonisolated(unsafe) static var sideProof = ProcessInfo.processInfo.environment["MFG_PROOF"] != "0"
 
-    /// v0.7: 10-bit made frames hold canonical x420 codes (MFG_Q10=0: the raw 16-bit interpolated words of v0.6).
+    /// 10-bit made frames hold canonical x420 codes (MFG_Q10=0: the raw 16-bit interpolated words).
     nonisolated(unsafe) static var quant10 = ProcessInfo.processInfo.environment["MFG_Q10"] != "0"
 
-    // v0.8 speed (P2) and 120 FPS (P3) switches. Each one leaves the made frames bit-identical (checked with
+    // Speed and 120 FPS switches. Each one leaves the made frames bit-identical (checked with
     // --digest); see MOTION.md for the measured effect.
     /// Pair work that does not need the motion search (buffer clears, the subtitle seed pre-test, the anchored
     /// search's zero and temporal-seed scores) runs in its own command buffer while VideoToolbox searches (MFG_PRE).
@@ -245,9 +249,9 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// Motion AI subtitle guard (MFG_AI_GLYPH=1; off by default, about 0.3 ms): the glyph passes run on AI pairs too
     /// (the refiner holds text px).
     /// Motion AI around fades (MFG_AI_FADE): default "hold": a fade / exposure pair (the fade guard's plan) and the
-    /// next `aiFadeHoldN` pairs stay with this engine, so a fade runs on one path (no per-pair AI / v0.8 switching
-    /// inside it); "ai": fade pairs go to the refiner too (measured 5.9 dB below v0.8's cross-fade on fade pairs);
-    /// "0": per pair (fade pairs alone to this engine, the b372ece behaviour). The v0.8 fallback keeps its cross-fade.
+    /// next `aiFadeHoldN` pairs stay with this engine, so a fade runs on one path (no per-pair AI / stage-warp switching
+    /// inside it); "ai": fade pairs go to the refiner too (measured 5.9 dB below the stage's cross-fade on fade pairs);
+    /// "0": per pair (fade pairs alone to this engine). The stage's own compose path keeps its cross-fade.
     /// With an exclusive refiner (live Motion AI, v2.1.33) the held pairs are all plain dissolves: a fade is one dissolve
     /// run from its first fade pair to `aiFadeHoldN` pairs after its last, never AI / dissolve alternating.
     nonisolated(unsafe) static var aiFadeMode = ProcessInfo.processInfo.environment["MFG_AI_FADE"] ?? "hold"
@@ -345,7 +349,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             func ef(_ k: String, _ d: Float) -> Float { Float(env[k] ?? "") ?? d }
             func ei(_ k: String, _ d: Int32) -> Int32 { Int32(env[k] ?? "") ?? d }
             cf(Self.p3f.x, 12)
-            // Subtitle guard (v0.6): stroke strength, same centre, same shape, world-patch margin, bins, world motion.
+            // Subtitle guard: stroke strength, same centre, same shape, world-patch margin, bins, world motion.
             cf(ef("MFG_GSTROKE", 0.035), 13); cf(ef("MFG_GCENTER", 0.012), 14); cf(ef("MFG_GSHAPE", 0.025), 15)
             cb(env["MFG_SOFTSIDE"] != "0", 16)
             ci(ei("MFG_P3DBG", 0), 17)
@@ -355,7 +359,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             cf(ef("MFG_SOFTM", 2), 21)
             ci(ei("MFG_SOFTC", 0), 22)
             cf(ef("MFG_GWORLD", 0.02), 23); ci(ei("MFG_GBINS", 3), 24); cf(ef("MFG_GMOVE", 2), 25)
-            // Shadow retry (v0.6): trigger (raw cost, mean change), admission (correlation, zero-mean cost, margin).
+            // Shadow retry: trigger (raw cost, mean change), admission (correlation, zero-mean cost, margin).
             cf(ef("MFG_SHE", 0.025), 26); cf(ef("MFG_SHMD", 0.015), 27)
             cf(ef("MFG_SOFTH", 0.004), 28)
             cf(ef("MFG_SHCORR", 0.75), 29); cf(ef("MFG_SHEZ", 0.012), 30); cf(ef("MFG_SHMARGIN", 0.004), 31)
@@ -375,7 +379,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             var tHalf: Float = 0.5, pairWork = true
             fc.setConstantValue(&tHalf, type: .float, index: 44); fc.setConstantValue(&pairWork, type: .bool, index: 45)
             cb(Self.sideProof, 46); cb(env["MFG_GFOOT"] == "1", 47); cb(env["MFG_SELX"] == "1", 48)
-            // v0.8: split phases of the anchored search / subtitle seeds (0 = whole kernel, 1 = before the motion
+            // Split phases of the anchored search / subtitle seeds (0 = whole kernel, 1 = before the motion
             // search, 2 = after it), exact early exit of the anchored match, HUD-read skip; spare bench constants.
             ci(0, 49); ci(0, 50); cb(Self.anchorExit, 51); cb(Self.hudSkip, 52)
             for k in 53...56 { cb(env["MFG_X\(k)"] == "1", k) }
@@ -510,7 +514,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     /// slot stays held (its scratch buffers may still be in use by the GPU) until the work really retires; until then
     /// `trySubmit` answers `.busy`, and the next admitted pair starts without the temporal seeds.
     public var watchdogMs = 250
-    /// Optional second engine on the pair's own fields (FramePortal's Motion AI): nil = this engine alone.
+    /// The Motion AI refiner on the pair's own fields (LayeredMix on the Neural Engine): nil = this stage alone.
     public var refiner: MotionPairRefiner?
     /// The last delivered frame came from the refiner (false for this engine's frame, a cut repeat, a fallback).
     public private(set) var lastRefined = false
@@ -535,7 +539,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     public func interpolate4(prev: CVPixelBuffer, cur: CVPixelBuffer, completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) {
         if trySubmit4(prev: prev, cur: cur, completion: completion) == .busy { completion(nil, Self.busyError) }
     }
-    /// `onPhase` (v0.8, MFG_PHASE): each made frame as soon as it is done, in order (index 0 = t 0.25), before the
+    /// `onPhase` (MFG_PHASE): each made frame as soon as it is done, in order (index 0 = t 0.25), before the
     /// completion; not called for a skipped or failed pair. Without the phase split all three arrive together.
     public func trySubmit4(prev: CVPixelBuffer, cur: CVPixelBuffer, onPhase: (@Sendable (Int, CVPixelBuffer) -> Void)? = nil,
                            completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) -> Admission {
@@ -701,7 +705,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         var cut = SIMD2<Float>(0, 0)
         var outs: [CVPixelBuffer] = []
         var yOs: [MTLTexture] = [], cOs: [MTLTexture] = []
-        /// v0.8: admission time, the before-search command buffer ran (MFG_PRE), the pair's outcome and first error
+        /// Admission time, the before-search command buffer ran (MFG_PRE), the pair's outcome and first error
         /// (set by the first completed command buffer), the per-phase delivery (MFG_PHASE).
         var tIn: CFTimeInterval = 0, pre = false, outcome: PairOutcome = .made, failed: Error?
         var onPhase: (@Sendable (Int, CVPixelBuffer) -> Void)?
@@ -732,7 +736,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         /// The work is over: release the slot first (state is already published), then deliver.
         func finish(_ pbs: [CVPixelBuffer]?, _ e: Error?) {
-            MotionInterpolator.aiMark(index, "out")
+            MotionFieldStage.aiMark(index, "out")
             lock.lock(); let r = !isRetired; isRetired = true; lock.unlock()
             if r { release() }
             deliver(pbs, e)
@@ -965,7 +969,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             guard dumpDir != nil else { return }
             if dumpBufs.isEmpty && Self.splat { dumpCopy(fA, "fA"); dumpCopy(fB, "fB") }
             dumpCopy(s, tp.t == 0.5 ? "mid" : String(format: "mid%03d", Int((tp.t * 100).rounded())))
-            // Round 12: the static-HUD cell state the selection just wrote (float2 per grid cell, .y > 0.5 = masked).
+            // The static-HUD cell state the selection just wrote (float2 per grid cell, .y > 0.5 = masked).
             if tp.t == 0.5 && Self.hud, let dir = dumpDir {
                 let n = gridSize.width * gridSize.height * 8
                 guard let b = device.makeBuffer(length: n, options: .storageModeShared) else { return }
@@ -1115,7 +1119,7 @@ public final class MotionInterpolator: @unchecked Sendable {
             e.setTexture(gbRaw, index: 0); e.setBuffer(emaBuf, offset: 0, index: 0); e.setBytes(&rate, length: 4, index: 1)
             dispatch(e, psoEma, guide)
         }
-        // An exclusive refiner (FramePortal's Motion AI, the only live engine on Mac): this engine shows no warp of its
+        // An exclusive refiner (Motion AI's LayeredMix refiner): this engine shows no warp of its
         // own. Every made frame it would warp (a pair the refiner declined, or the deferred buffer of a pair whose
         // refined frames are late or failed) is the plain dissolve (1 - t)·A + t·B instead; cuts still repeat A.
         let dissolveOnly = refiner?.exclusive ?? false
@@ -1533,7 +1537,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         return negTex
     }
 
-    /// Threadgroup shapes that differ from 16×16 (measured on an M2, see MOTION_PROGRESS v0.5).
+    /// Threadgroup shapes that differ from 16×16 (measured on an M2).
     static let defaultTG: [String: MTLSize] = ["mfg_anchor": MTLSize(width: 8, height: 8, depth: 1)]
     private let tg: [ObjectIdentifier: MTLSize]
 
@@ -1890,7 +1894,7 @@ public final class MotionInterpolator: @unchecked Sendable {
 
     /// Bench: one line per pair with the cut evidence (MFG_CUTLOG=1).
     nonisolated(unsafe) static var cutLog = ProcessInfo.processInfo.environment["MFG_CUTLOG"] == "1"
-    /// A rejected pair is skipped (completion(nil, nil), the v0.6 behaviour) instead of a clean repeat (MFG_REJECT=skip).
+    /// A rejected pair is skipped (completion(nil, nil), the earlier behaviour) instead of a clean repeat (MFG_REJECT=skip).
     nonisolated(unsafe) static var rejectSkips = ProcessInfo.processInfo.environment["MFG_REJECT"] == "skip"
     /// Hard-cut thresholds (MFG_CUT=0 off): texture change and brightness-histogram distance of the guides (0...1
     /// each), and the share of grid cells whose best match is poor (cost over 0.04: they fade toward the plain blend,
@@ -1954,9 +1958,9 @@ public final class MotionInterpolator: @unchecked Sendable {
     }
 
     struct AnchorParams { var blk: SIMD2<Float>; var glob: SIMD2<Float>; var lam: Float; var step: Int32; var g: Float
-                          var tap: Float = MotionInterpolator.anchorTap; var tap2: Float = MotionInterpolator.anchorTap2
-                          var subAll: Int32 = MotionInterpolator.subAll; var temporal: Int32 = 0
-                          var pring: Int32 = MotionInterpolator.propRing ? 1 : 0 }
+                          var tap: Float = MotionFieldStage.anchorTap; var tap2: Float = MotionFieldStage.anchorTap2
+                          var subAll: Int32 = MotionFieldStage.subAll; var temporal: Int32 = 0
+                          var pring: Int32 = MotionFieldStage.propRing ? 1 : 0 }
 
     private final class MotionBox: @unchecked Sendable { var vA: CVPixelBuffer?; var vB: CVPixelBuffer?; var error: Error? }
 
@@ -1974,7 +1978,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     constant float kTap2 [[function_constant(3)]];
     constant bool kPring [[function_constant(4)]];
     constant bool kSubAll [[function_constant(5)]];
-    // v0.5 quality changes (bit set = on; MFG_P2 / the per-feature switches, see MOTION.md).
+    // Quality changes (bit set = on; MFG_P2 / the per-feature switches, see MOTION.md).
     constant int kP2 [[function_constant(6)]];
     constant float kOccE [[function_constant(7)]];          // proven occlusion: foreground match under this (MFG_OCCE)
     constant float kOccM [[function_constant(8)]];          // ... and the other end this much worse (MFG_OCCM)
@@ -1986,7 +1990,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     #define P2_MARGIN 8
     #define P2_SUBPIX 16
     #define P2_HOLE 64
-    // Pass 3 and v0.6 (MFG_P3 / per-feature switches, see MOTION.md).
+    // Pass 3 (MFG_P3 / per-feature switches, see MOTION.md).
     constant int kP3 [[function_constant(11)]];
     constant float kSoftS [[function_constant(12)]];        // soft upsample: cost scale (MFG_SOFTS)
     constant float kGStroke [[function_constant(13)]];      // subtitle guard: min paired stroke strength (MFG_GSTROKE)
@@ -2028,13 +2032,13 @@ public final class MotionInterpolator: @unchecked Sendable {
     // updates the per-pair state (static-HUD evidence, bad-match count); the extra 4x passes do not.
     constant float kT [[function_constant(44)]];
     constant bool kPairWork [[function_constant(45)]];
-    // v0.7: occlusion side proof and cost stay with the vector that proved them (MFG_PROOF).
+    // Occlusion side proof and cost stay with the vector that proved them (MFG_PROOF).
     constant bool kSideProof [[function_constant(46)]];
-    // v0.7: subtitle anti-copy tests every texel of a sample's bilinear footprint (MFG_GFOOT).
+    // Subtitle anti-copy tests every texel of a sample's bilinear footprint (MFG_GFOOT).
     constant bool kGFoot [[function_constant(47)]];
-    // v0.7: exact early exit of the selection's 5×5 window (MFG_SELX=1; off: bit-identical but 0.1 ms slower on an M2).
+    // Exact early exit of the selection's 5×5 window (MFG_SELX=1; off: bit-identical but 0.1 ms slower on an M2).
     constant bool kSelExit [[function_constant(48)]];
-    // v0.8: the anchored search / subtitle seeds split around the motion search (0 whole, 1 before, 2 after; MFG_PRE),
+    // The anchored search / subtitle seeds split around the motion search (0 whole, 1 before, 2 after; MFG_PRE),
     // exact early exit of the anchored match (MFG_AEXIT), static-HUD reads skipped while no cell is masked (MFG_HUDSKIP).
     constant int kAPhase [[function_constant(49)]];
     constant int kGPhase [[function_constant(50)]];
@@ -2055,7 +2059,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         float2 f = m / gsz;
         return f.x >= 30.0 / 1920.0 && f.x <= 450.0 / 1920.0 && f.y >= 820.0 / 1080.0 && f.y <= 1050.0 / 1080.0;
     }
-    constant bool kReach [[function_constant(58)]];         // v0.8: measured subtitle-guard reach (MFG_REACH)
+    constant bool kReach [[function_constant(58)]];         // Measured subtitle-guard reach (MFG_REACH)
     #define TA (kT)
     #define TB (1.0 - kT)
     #define BLT(a, b) (kT == 0.5 ? 0.5 * ((a) + (b)) : mix((a), (b), kT))
@@ -2299,7 +2303,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         float2 cbest = float2(0); float ccost = (fl[0] & 1) ? bestCost : 1e9;   // best forward-backward consistent splat
         float2 mbest = float2(0); float mcost = 1e9;            // P3_HUDPX: best moving vector, HUD crossing not penalised
-        // v0.7 exact early exit (kSelExit): the 5×5 window stops once its partial sum, with this candidate's penalties
+        // Exact early exit (kSelExit): the 5×5 window stops once its partial sum, with this candidate's penalties
         // added in the same order, already reaches the score it would have to beat (bestCost, or ccost for a consistent
         // splat). Every term is non-negative, so such a candidate can never win; its score is recomputed in full only
         // if the occlusion test below reads it (bit q of ex).
@@ -2544,7 +2548,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     // Anchored match cost: 3×3 taps `tap` guide px apart around S's position (cached in sv[0..8]), centre-weighted,
     // plus (tap2 > 0) a context ring of 8 taps tap2 px out (sv[9..16]), weighted like the whole inner window.
     // Returns early (≥ bound) once the inner part alone cannot beat `bound`.
-    // kAExit (v0.8): also stops after each row of the inner window and after each half of the ring once the partial
+    // kAExit: also stops after each row of the inner window and after each half of the ring once the partial
     // cost is surely over the bound (by 1e-6, far more than a rounding step at these costs): such a candidate loses
     // in every caller (all of them only test cost + pen < bc with bound = bc - pen), so 1e9 stands in for its cost.
     inline float sadS(thread const float *sv, texture2d<float, access::sample> D, float2 pd, float tp, float tp2, float bound, float2 ps) {
@@ -2743,7 +2747,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         half4 c = F.read(id);
         if (float(c.z) > P.w) return;
         float2 v = float2(c.xy);
-        // v0.8 (MFG_REACH): the largest vertical component a splatted vector can bring into the selection, 1/16 px.
+        // MFG_REACH: the largest vertical component a splatted vector can bring into the selection, 1/16 px.
         if (kReach) atomic_fetch_max_explicit(reach, uint(ceil(fabs(v.y) * 16.0)), memory_order_relaxed);
         float2 t = ((float2(id) + 0.5) * G + (P.z < 0 ? TA : TB) * v) / G;   // A side (P.z < 0) moves t of its way, B side 1 - t              // target cell
         if (any(t < 0.0) || t.x >= float(W) || t.y >= float(H)) return;
@@ -2770,7 +2774,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         half4 c = F.read(id);
         if (float(c.z) > P.w) return;
         float2 v = float2(c.xy);
-        // v0.8 (MFG_REACH): the largest vertical component a splatted vector can bring into the selection, 1/16 px.
+        // MFG_REACH: the largest vertical component a splatted vector can bring into the selection, 1/16 px.
         if (kReach) atomic_fetch_max_explicit(reach, uint(ceil(fabs(v.y) * 16.0)), memory_order_relaxed);
         float2 d = P.z * v;
         int2 o = int2(floor(((float2(id) + 0.5) * G + v) / G));
@@ -3052,7 +3056,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         co.write(float4(warpC(ca, cb, float4(mid.read(id)), id, s, fb, 0, false), 0, 1), id);
     }
 
-    // Subtitle guard (P3_GLYPH, v0.6), pair-local: subtitle / pop-up text inside the configured band (rows band.x to
+    // Subtitle guard (P3_GLYPH), pair-local: subtitle / pop-up text inside the configured band (rows band.x to
     // band.y of the guide), found in this pair alone (separate from the learned static-HUD mask), on normalized luma.
     // Stroke test: on the H and V axes at radii 1 and 2 px, dl = I(p) - I(p - r axis), dr = I(p) - I(p + r axis); with
     // the same nonzero sign, strength = sign(dl) min(|dl|, |dr|) (the strongest of the four).
@@ -3185,7 +3189,7 @@ public final class MotionInterpolator: @unchecked Sendable {
     // Indirect grids for the rows [split, H) of the fused warp: the glyph kernel runs only on the threadgroup rows
     // within kGReach guide px of a glyph row of this pair, the plain copy on the rest (above and below). args:
     // three grids (glyph, plain above, plain below) then their first rows. p = (tg cols, tg height, split, H).
-    // v0.8 (kReach, MFG_REACH): the reach is measured instead of the fixed 48 guide px: the largest vertical vector
+    // kReach (MFG_REACH): the reach is measured instead of the fixed 48 guide px: the largest vertical vector
     // component the warp can use (anchored fields as splatted, anyG[3], and the VideoToolbox fields, rr.x; 1/16 px)
     // times the largest phase share (rr.y / 16), plus 2 px for the bilinear footprint; p.z is then 0 (whole frame).
     kernel void mfg_gargs(device const uint *anyG [[buffer(0)]], device uint *args [[buffer(1)]], constant uint4 &p [[buffer(2)]],
@@ -3267,7 +3271,7 @@ public final class MotionInterpolator: @unchecked Sendable {
         uint b = M.read(uint2(g)).r, q = uint((n.y & 1) * 2 + (n.x & 1));
         return ((b >> q) & 1u) | (((b >> (4 + q)) & 1u) << 1) | (((b >> (8 + q)) & 1u) << 2);
     }
-    // v0.7 (kGFoot): glyph classes of every texel of the bilinear footprint at pn (the sampler reads the 2×2 texels
+    // kGFoot: glyph classes of every texel of the bilinear footprint at pn (the sampler reads the 2×2 texels
     // around pn - 0.5), not just the texel under pn: a dark outline texel next to the sample can carry half the weight.
     inline uint gFoot(texture2d<uint, access::read> M, int2 band, float2 pn) {
         if (!kGFoot) return gAt(M, band, pn);
@@ -3315,7 +3319,7 @@ public final class MotionInterpolator: @unchecked Sendable {
                            constant int &rt [[buffer(3)]], device const uint *anyG [[buffer(4)]], device const int &rowOff [[buffer(5)]], constant int &q10 [[buffer(6)]],
                            uint2 tid [[thread_position_in_grid]]) {
         uint2 id = uint2(tid.x, tid.y + uint(rowOff));
-        // v0.7: 10-bit output (q10) written as canonical x420 codes (low 6 bits zero), as the decoder's own frames.
+        // 10-bit output (q10) written as canonical x420 codes (low 6 bits zero), as the decoder's own frames.
         #define Q10(v) (q10 != 0 ? clamp(rint((v) * (65535.0 / 64.0)), 0.0, 1023.0) * (64.0 / 65535.0) : (v))
         float2 cs = float2(co.get_width(), co.get_height());
         if (id.x >= uint(cs.x) || id.y >= uint(cs.y)) return;
@@ -3340,11 +3344,11 @@ public final class MotionInterpolator: @unchecked Sendable {
         }
         bool done = false;
         if ((kP3 & P3_SOFT) && kSoftV2 && rt != 1) {
-            // Soft upsample, v0.6 form (same idea as the v0.5 loop below, in a few registers): the 3×3 cells around the
+            // Soft upsample, register form (same idea as the loop below, in a few registers): the 3×3 cells around the
             // pixel with a tent 1.5 cells wide stream into at most 3 entries (a cell joins an entry whose vector is
             // within kSoftM px on the same side, as their weighted mean; a fourth distinct vector is dropped). Each
             // entry is scored at the pixel, weighted bw * exp(-(c - c_min) / kSoftS), and the kSoftTop (2) strongest
-            // are warped. v0.5 kept up to 10 entries in a dynamically indexed array: spilled registers made the whole
+            // are warped. The loop form keeps up to 10 entries in a dynamically indexed array: spilled registers made the whole
             // pass about 4 ms slower than the hard pick.
             int2 hi = int2(q.get_width() - 1, q.get_height() - 1);
             float2 m = float2(id) + 0.5, u = m / G - 0.5;
@@ -3560,15 +3564,15 @@ public final class MotionInterpolator: @unchecked Sendable {
 // MARK: bench only: the anchored search alone (ANE gate)
 
 @available(macOS 26.0, iOS 26.0, *)
-extension MotionInterpolator {
-    /// Bench only (`--ane-gate`, Round 8): v0.8's anchored search with none of the engine's other pair work, so a
+extension MotionFieldStage {
+    /// Bench only (`--ane-gate`): the stage's anchored search with none of the engine's other pair work, so a
     /// standalone AI chain can feed slot 5 of the real pack with the production fields. Same kernels, function
     /// constants, parameters, threadgroups, MFG_PRE split and temporal seeds (fAs / fBs ping-pong, `hasPrev`) as
     /// `encodePre` + `run`; the engine's guides, motion session and pairs are not used. Never called live, and an
     /// instance used for this must not also run `interpolate` (both drive the same seed parity).
     /// Before the motion search: the zero-vector and temporal-seed scores of both sides (nil when the configuration
     /// runs the whole kernel after the search, as `run` then does). Committed by the caller.
-    /// `into`: encode into the caller's command buffer (its queue orders it before the post part; R8 anchor fusion)
+    /// `into`: encode into the caller's command buffer (its queue orders it before the post part; anchor fusion)
     /// instead of a new one on this engine's queue. Same encoding either way.
     func benchAnchorsPre(ga: MTLTexture, gb: MTLTexture, into: MTLCommandBuffer? = nil) -> MTLCommandBuffer? {
         guard Self.preVT && !Self.profile && Self.splat && Self.grid > 1, let cmd = into ?? queue.makeCommandBuffer(),
@@ -3596,7 +3600,7 @@ extension MotionInterpolator {
     /// (`pre`: `benchAnchorsPre` ran for this pair). Returns this pair's fields A -> B, B -> A (rgba16Float on the
     /// selection grid, guide px) and moves the seed parity on, as `run` does at its commit.
     /// `glob`: the camera median `fieldStats(vB).median`, when the caller already has it (computed off the critical
-    /// path, R8 anchor fusion); nil computes it here as before.
+    /// path, anchor fusion); nil computes it here as before.
     func benchAnchors(_ cmd: MTLCommandBuffer, ga: MTLTexture, gb: MTLTexture, va: MTLTexture, vb: MTLTexture, vB: CVPixelBuffer,
                       pre: Bool, glob given: SIMD2<Float>? = nil) -> (fA: MTLTexture, fB: MTLTexture)? {
         guard Self.splat, let e = cmd.makeComputeCommandEncoder(dispatchType: .concurrent) else { return nil }
@@ -3637,7 +3641,7 @@ extension MotionInterpolator {
     /// Selection grid of the anchored fields (cells) and its cell size in guide px.
     var benchAnchorGrid: (cells: Size, grid: Int) { (gridSize, Self.grid) }
 
-    /// Bench only (`--ane-gate --v08geom`, Round 11): v0.8's pair work after the anchored search up to and including
+    /// Bench only (`--ane-gate`): the stage's pair work after the anchored search up to and including
     /// the grid fix, for every made frame, and none of its warp or blend: the splat buffer clears, the static-HUD
     /// state, the splat of both fields, the selection, the grid fix and the long-term means update, encoded as `run`
     /// encodes them (same kernels, function constants, bindings, barriers and MFG_REORDER placement; t = 0.5 alone, or
@@ -3648,7 +3652,7 @@ extension MotionInterpolator {
     /// grid, the dumped `mid`: .xy = d guide px, .z cost, .w side), valid once `cmd` retired. Never called live; an
     /// instance used for this runs `benchAnchors` too and never `interpolate`.
     /// `profile`: each stage in its own command buffer on this engine's queue, waited, GPU ms into `stageMs`
-    /// ("r11.fills", "r11.splat", "r11.select", "r11.gridfix"); `cmd` is then only used for the fills.
+    /// ("stage.fills", "stage.splat", "stage.select", "stage.gridfix"); `cmd` is then only used for the fills.
     /// `parallel` (4x): the three phases' splats, then selections, then grid fixes run side by side (one barrier per
     /// stage instead of per phase). Same output: only the t = 0.5 pass does pair work (kPairWork: HUD state, counts),
     /// the others read nothing a sibling phase writes, and the means update still follows every selection.
@@ -3676,7 +3680,7 @@ extension MotionInterpolator {
         var cmd = cmd
         if profile {
             cmd.commit(); cmd.waitUntilCompleted()
-            Self.stageMs["r11.fills", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
+            Self.stageMs["stage.fills", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000)
             guard let c = queue.makeCommandBuffer() else { return nil }
             cmd = c
         }
@@ -3766,7 +3770,7 @@ extension MotionInterpolator {
                 e.setBuffer(hudAny, offset: hudPar * 4, index: 5); e.setBuffer(gAny, offset: 12, index: 8)
                 dispatch(e, tp.splat, gridSize)
             }
-            cut("r11.splat")
+            cut("stage.splat")
             // run: selectPass
             let (gm, gx) = grids[pi]
             var selOut = gm
@@ -3787,7 +3791,7 @@ extension MotionInterpolator {
             dispatch(e, benchPan >= Self.popS ? (tp.selectPop ?? tp.select) : tp.select, gridSize)
             let last = pi == passes.count - 1
             if (Self.p2 & 64) != 0 || (Self.p3 & 8) != 0 {
-                cut("r11.select")
+                cut("stage.select")
                 if reo && last && Self.hud { emaPass(); emaDone = true }
                 var th = SIMD2<Float>(Self.holeCost, 0.06)
                 e.setTexture(ga, index: 0); e.setTexture(gb, index: 1); e.setTexture(gm, index: 2); e.setTexture(gx, index: 3)
@@ -3796,26 +3800,26 @@ extension MotionInterpolator {
                 e.setBytes(&th, length: 8, index: 3); e.setBuffer(hudAny, offset: hudPar * 4, index: 4)
                 dispatch(e, tp.gridFix, gridSize)
                 selOut = gx
-                cut("r11.gridfix")
+                cut("stage.gridfix")
             } else if reo && last && Self.hud { barrier(); emaPass(); emaDone = true }
             outs.append(selOut)
         }
         if Self.hud && !emaDone { barrier(); emaPass() }
         e.endEncoding()
-        if profile { cmd.commit(); cmd.waitUntilCompleted(); Self.stageMs["r11.ema", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000) }
+        if profile { cmd.commit(); cmd.waitUntilCompleted(); Self.stageMs["stage.ema", default: []].append((cmd.gpuEndTime - cmd.gpuStartTime) * 1000) }
         hudClear = false
         hudPar = 1 - hudPar
         return outs
     }
 }
 
-/// A second engine on a pair's own fields (FramePortal's Motion AI): asked for every pair, encodes its pack into the
+/// The refiner hook on a pair's own fields (Motion AI's LayeredMix refiner): asked for every pair, encodes its pack into the
 /// pair's command buffer after this engine's first splat, gets this engine's midpoint grid of every made frame after
 /// its grid fix, and finishes the pair's frames once that buffer retired. This engine's frames are the fallback
 /// whenever it declines, fails or is late (its warps then run from a deferred buffer); with an `exclusive` refiner
 /// that fallback is a plain dissolve of A and B instead (no warp of this engine is shown). One pair at a time.
 @available(macOS 26.0, iOS 26.0, *)
-public protocol MotionPairRefiner: AnyObject, Sendable {
+protocol MotionPairRefiner: AnyObject, Sendable {
     /// Take this pair (`phases` made frames: 1, or 3 for 4x)? `eligible` false: a pair the refiner cannot cover (fade
     /// guard, phase split, profiling). False = this engine alone (the refiner records why).
     func begin(pair: Int, device: MTLDevice, width: Int, height: Int, phases: Int, eligible: Bool) -> Bool
@@ -3851,7 +3855,7 @@ public protocol MotionPairRefiner: AnyObject, Sendable {
     func refine(pair: Int, deliver: @escaping @Sendable (Bool) -> Void)
 }
 @available(macOS 26.0, iOS 26.0, *)
-public extension MotionPairRefiner {
+extension MotionPairRefiner {
     func encodeEarly(_ cmd: MTLCommandBuffer, _ i: MotionRefineInputs) -> Bool { false }
     func encodeGlyph(_ cmd: MTLCommandBuffer) {}
     var exclusive: Bool { false }
@@ -3861,7 +3865,7 @@ public extension MotionPairRefiner {
 
 /// What a refiner reads from a pair, and its own output planes (8-bit 420v or 10-bit x420 views), one per made frame.
 @available(macOS 26.0, iOS 26.0, *)
-public struct MotionRefineInputs: @unchecked Sendable {
+struct MotionRefineInputs: @unchecked Sendable {
     public var yA, cA, yB, cB: MTLTexture
     public var yOs, cOs: [MTLTexture]
     /// VideoToolbox fields (rg16Float, guide px): A -> B and B -> A.
@@ -3873,7 +3877,7 @@ public struct MotionRefineInputs: @unchecked Sendable {
     /// Static-HUD state, float2 per grid cell (.y > 0.5: the cell is held as HUD); `hudOn` false: none.
     public var hud: MTLBuffer
     public var hudOn: Bool
-    public var cells: MotionInterpolator.Size, grid: Int, guide: MotionInterpolator.Size
+    public var cells: MotionFieldStage.Size, grid: Int, guide: MotionFieldStage.Size
     /// Subtitle guard: glyph classes per guide px (r16Uint, band rows) and its found-flag buffer; nil = off.
     public var glyphMask: MTLTexture?, glyphAny: MTLBuffer?
     public var band: SIMD2<Int32>

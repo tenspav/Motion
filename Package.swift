@@ -9,7 +9,17 @@ let package = Package(
         .executable(name: "motion-bench", targets: ["motion-bench"]),
     ],
     targets: [
-        .target(name: "Motion", path: "Sources/Motion"),
+        .target(
+            name: "Motion",
+            path: "Sources/Motion",
+            resources: [.copy("Resources")],
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("CoreML"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("VideoToolbox"),
+            ]
+        ),
         .executableTarget(name: "motion-bench", dependencies: ["Motion"], path: "Sources/motion-bench"),
         .testTarget(name: "MotionTests", dependencies: ["Motion"], path: "Tests/MotionTests"),
     ],

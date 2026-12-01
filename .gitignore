@@ -3,3 +3,5 @@
 *.png
 *.csv
 .DS_Store
+# Compiled Core ML models are built on first use; never commit one.
+*.mlmodelc

@@ -3,9 +3,10 @@ import CoreVideo
 import Metal
 @testable import Motion
 
-/// Smoke tests on the GPU: a synthetic pan through the engine, with and without a refiner that declines every pair.
+/// Motion-field stage smoke tests on the GPU: a synthetic pan through the stage, with and without a refiner that
+/// declines every pair.
 @available(macOS 26.0, iOS 26.0, *)
-final class MotionTests: XCTestCase {
+final class MotionFieldStageTests: XCTestCase {
     static let w = 640, h = 360, shift = 6
 
     /// A textured 8-bit 420v frame, IOSurface-backed, panned `dx` px to the left.
@@ -70,7 +71,7 @@ final class MotionTests: XCTestCase {
     /// Runs one pair through a fresh engine and returns the made frame.
     func make(refiner: MotionPairRefiner?) throws -> CVPixelBuffer {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
-        let m = try XCTUnwrap(MotionInterpolator(width: Self.w, height: Self.h))
+        let m = try XCTUnwrap(MotionFieldStage(width: Self.w, height: Self.h))
         m.refiner = refiner
         try m.start(); defer { m.end() }
         let a = Self.frame(dx: 0), b = Self.frame(dx: Self.shift)
@@ -119,11 +120,11 @@ final class MotionTests: XCTestCase {
     func testFadeHysteresis() {
         // Default mode: a fade pair holds the refiner off for `holdN` more pairs.
         var hold = 0, ok = true
-        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: true, hold: hold, holdN: 2); XCTAssertFalse(ok)
-        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
-        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
-        (ok, hold) = MotionInterpolator.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertTrue(ok)
-        XCTAssertTrue(MotionInterpolator.aiFadeStep(mode: "ai", fadePair: true, hold: 0, holdN: 2).refinerOK)
-        XCTAssertFalse(MotionInterpolator.aiFadeStep(mode: "0", fadePair: true, hold: 0, holdN: 2).refinerOK)
+        (ok, hold) = MotionFieldStage.aiFadeStep(mode: "", fadePair: true, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionFieldStage.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionFieldStage.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertFalse(ok)
+        (ok, hold) = MotionFieldStage.aiFadeStep(mode: "", fadePair: false, hold: hold, holdN: 2); XCTAssertTrue(ok)
+        XCTAssertTrue(MotionFieldStage.aiFadeStep(mode: "ai", fadePair: true, hold: 0, holdN: 2).refinerOK)
+        XCTAssertFalse(MotionFieldStage.aiFadeStep(mode: "0", fadePair: true, hold: 0, holdN: 2).refinerOK)
     }
 }
