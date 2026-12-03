@@ -8,6 +8,21 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 | 1.0-beta | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
 
+## Every frame size (2026-12-03)
+
+**How.** 1.3.0 only swapped two-byte sizes in place, so frames under 1024 px a side (720p: 90 cells high) were refused. The reshape now re-encodes the spec: it walks the protobuf from the top, descends only into the length-delimited fields that hold a size to change, writes the new varints and recomputes every enclosing length. Any frame up to 3840 wide with both sides a multiple of 8 works; letterboxed films can be fed without padding.
+
+**Measured** (MacBook Air M2, 2x skip-one on the same 59.94 FPS handheld clip, scaled):
+
+| Size | Blend (Y / edge / steady) | Motion AI (Y / edge / steady) | AI pairs | Neural Engine p50 | Made frames, p50 / p95 |
+|---|---|---|---|---|---|
+| 1280 x 720 | 33.73 / 21.34 / 28.95 dB | **40.73 / 27.73 / 37.54 dB** | 120 / 120 | 0.4 ms | 7.3 / 9.1 ms |
+| 1920 x 1080 | 33.53 / 20.47 / 28.73 dB | **41.07 / 27.06 / 37.85 dB** | 120 / 120 | 0.8 ms | 9.0 / 12.2 ms |
+| 2560 x 1440 | 33.46 / 19.99 / 28.66 dB | **41.19 / 26.66 / 38.03 dB** | 120 / 120 | 1.4 ms | 16.3 / 16.9 ms |
+| 3840 x 2160 | 33.36 / 19.25 / 28.56 dB | **41.38 / 25.43 / 38.14 dB** | 120 / 120 | 3.2 ms | 31.6 / 45.2 ms |
+
+A 1920 x 800 letterboxed 23.976 FPS scene in film mode: 116 of 120 pairs AI frames (2 late, 2 busy). 1080p results are the same as before (gameplay skip-one 38.09 dB).
+
 ## 4K frames (2026-12-03)
 
 **How.** The model is convolutions only (no reshape, no fixed-size op), so its weights work at any raster. Its spec stores the 1080p raster (135 x 240 cells) in the feature descriptions and in every tensor type of the program. On load, `MotionAIModel` writes a copy of the package with those sizes changed to the session's (270 x 480 for 4K), compiles it and caches it. Both sizes are two-byte varints, so no message length changes; the result reshapes back to the original byte for byte. Any frame of at least 1024 px a side (cells >= 128) works this way, 1440p included. The AI's grace after the stage's decision grows with the frame (4K: x 2.5).

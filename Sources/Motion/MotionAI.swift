@@ -17,8 +17,8 @@ import Metal
 /// `shouldShowNative()` asks the caller to show real frames only until probes see it free again.
 ///
 /// One pair at a time. Frames are IOSurface-backed 420v (8-bit) or x420 (10-bit) buffers; the made frame comes back
-/// in the same format. The model is reshaped to the session's frame size on first use (1024 px a side up to 3840 x
-/// 2160, both multiples of 8; one size loaded at a time, process-wide).
+/// in the same format. The model is reshaped to the session's frame size on first use (up to 3840 wide, both sides a
+/// multiple of 8; one size loaded at a time, process-wide).
 @available(macOS 26.0, iOS 26.0, *)
 public final class MotionAI: @unchecked Sendable {
     /// Frames made per real pair: one (t = 0.5, 30 -> 60 FPS), three (t = 0.25, 0.5, 0.75, 30 -> 120 FPS), or the

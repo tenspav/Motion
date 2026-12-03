@@ -35,8 +35,8 @@ final class MotionAIRefiner: @unchecked Sendable {
     nonisolated(unsafe) private static var wanted: (w: Int, h: Int)?
 
     /// A session at `width` x `height` is about to run: the model is loaded for that size (the bundled model is pure
-    /// convolution, so `MotionAIModel` reshapes its inputs; any size of at least 1024 x 1024 up to the stage's limit,
-    /// both multiples of 8, plus the model's own). A loaded model of another size is dropped and reloaded.
+    /// convolution, so `MotionAIModel` reshapes its inputs; any size up to the stage's limit, both sides multiples of
+    /// 8). A loaded model of another size is dropped and reloaded.
     static func want(width: Int, height: Int) {
         guard width % 8 == 0, height % 8 == 0 else { return }
         stateLock.withLock {

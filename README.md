@@ -38,7 +38,7 @@ A game stream arrives at 30 frames per second. Motion AI draws a new frame betwe
 - Never blocks the caller: one pair at a time, a busy pair is refused at once.
 - Never shows a broken frame: a pair the AI cannot finish in time is a plain dissolve of the two real frames; a hard cut repeats the real frame.
 - Optional 30 → 120 FPS mode (three frames per pair) for 120 Hz displays.
-- 1080p, 1440p and 4K frames (the model is reshaped to the frame size on first use).
+- Any frame size up to 3840 wide with both sides a multiple of 8: 720p, 1080p, 1440p, 4K, letterboxed 1920 × 800 (the model is reshaped to the frame size on first use).
 - Film modes: 24 → 60 FPS for movies and series on 60 Hz screens, 24 → 120 FPS on 120 Hz screens (also 23.976 → 59.94 / 119.88), evenly spaced in time.
 
 ## Architecture
@@ -94,7 +94,7 @@ The made-frame time runs from the second real frame to the finished made frame. 
 | **Pop-up boxes** | A box fades in or out over a panning map or menu | Stage 1 puts outlier vectors that fail the forward-backward check back on the zero or camera vector |
 | **Static HUD, panel, subtitles** | Minimaps, icons, prompts, subtitle text | Stage 1 keeps them on the zero vector or blends them in place; the compose reads that through the midpoint grid |
 | **Neural Engine contention** | More than 25 % of the last 60 AI pairs were late or found the refiner busy | `shouldShowNative()` returns true: show the real frames only (no dissolves, no added latency). A probe prediction every 15 native frames, off the frame path, times the Neural Engine; 3 probes in a row under 3 ms resume Motion AI |
-| **No usable model** | No model, a model without the expected outputs, or a frame size the model cannot be reshaped to (under 1024 px a side) | `unavailableReason` says why; pairs dissolve meanwhile, so show native frames |
+| **No usable model** | No model, a model without the expected outputs, or a frame size that is not a multiple of 8 | `unavailableReason` says why; pairs dissolve meanwhile, so show native frames |
 
 Why the contention guard exists: macOS background work can hold the Neural Engine for minutes. In one live session the prediction went from about 1.4 ms to 5.3 / 5.6 ms (p50 / p95) and 203 of 214 pairs missed their deadline [4].
 
@@ -137,7 +137,7 @@ motion.interpolateFilm(prev: prev, cur: cur, odd: k % 2 == 1) { frames, error in
 }
 ```
 
-Five frames per two source frames, all evenly spaced at 1/60 s. Odd source frames are never shown directly (their moment falls between two refreshes). Letterboxed films are fine: pad them to a full 16:9 frame (1920 × 1080, 2560 × 1440 or 3840 × 2160).
+Five frames per two source frames, all evenly spaced at 1/60 s. Odd source frames are never shown directly (their moment falls between two refreshes). Letterboxed films can be fed as they are (e.g. 1920 × 800) or padded to 16:9.
 
 **Film 120 (24 → 120 FPS).** `MotionAI(width:height:rate: .film120)`: show every source frame, then the four frames `interpolateFilm` returns (t = 0.2, 0.4, 0.6, 0.8; `odd` is ignored), one per 120 Hz refresh. About 20 to 25 ms per pair on a MacBook Air M2 at 1080p, inside the 41.7 ms a 24 FPS pair leaves.
 
@@ -162,7 +162,7 @@ Motion AI loads `Sources/Motion/Resources/MotionAI-LayeredMix-open.mlpackage` (a
 
 The package ships **`MotionAI-LayeredMix-open`**, a 28K-parameter FP16 model trained from random initialization on open data only: CC0 procedural scenes made for this project and CC BY 3.0 Blender Foundation films, encoded and decoded through low-latency HEVC like a real stream. Every op runs on the Neural Engine. Clone the repo and the full engine works with no extra download. See the [model card](MODEL_CARD.md) and [DATASETS.md](DATASETS.md).
 
-The engine binds this contract (`layered-mix-v1`). Every tensor is Float16 with shape `[1, C, H, W]`, H × W = frame size / 8 (135 × 240 for 1920 × 1080). The bundled model is convolutions only, so the engine reshapes it to the session's frame size on first use (cached; any size from 1024 px a side up to 3840 wide, both multiples of 8, e.g. 2560 × 1440 or 3840 × 2160):
+The engine binds this contract (`layered-mix-v1`). Every tensor is Float16 with shape `[1, C, H, W]`, H × W = frame size / 8 (135 × 240 for 1920 × 1080). The bundled model is convolutions only, so the engine reshapes it to the session's frame size on first use (cached; any size up to 3840 wide with both sides a multiple of 8, e.g. 1280 × 720, 2560 × 1440, 3840 × 2160):
 
 | Input | C | Contents |
 |---|---|---|

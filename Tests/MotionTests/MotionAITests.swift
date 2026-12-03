@@ -80,7 +80,7 @@ final class MotionAITests: XCTestCase {
 
     // MARK: reshaping
 
-    /// The bundled model reshapes to 4K and back byte for byte; sizes under 1024 px a side are refused.
+    /// The bundled model reshapes to 4K and back byte for byte, and to smaller sizes (shorter varints, re-encoded).
     func testModelReshape() throws {
         guard let u = MotionAIModel.bundledURL, u.pathExtension == "mlpackage" else { throw XCTSkip("no bundled .mlpackage") }
         let d = try Data(contentsOf: u.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel"))
@@ -91,7 +91,12 @@ final class MotionAITests: XCTestCase {
         let r = try XCTUnwrap(MotionAIModel.nativeRaster(big))
         XCTAssertEqual(r.w, 480); XCTAssertEqual(r.h, 270)
         XCTAssertEqual(try MotionAIModel.reshaped(big, from: r, to: own), d)
-        XCTAssertThrowsError(try MotionAIModel.reshaped(d, from: own, to: (80, 45)))
+        for (w, h) in [(160, 90), (320, 180), (80, 45), (240, 100)] {          // 720p, 1440p, 360p, 1920 x 800
+            let x = try MotionAIModel.reshaped(d, from: own, to: (w, h))
+            let r = try XCTUnwrap(MotionAIModel.nativeRaster(x))
+            XCTAssertEqual(r.w, w); XCTAssertEqual(r.h, h)
+        }
+        XCTAssertThrowsError(try MotionAIModel.reshaped(d, from: own, to: (0, 45)))
     }
 
     // MARK: no model
