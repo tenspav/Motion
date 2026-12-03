@@ -38,6 +38,7 @@ A game stream arrives at 30 frames per second. Motion AI draws a new frame betwe
 - Never blocks the caller: one pair at a time, a busy pair is refused at once.
 - Never shows a broken frame: a pair the AI cannot finish in time is a plain dissolve of the two real frames; a hard cut repeats the real frame.
 - Optional 30 → 120 FPS mode (three frames per pair) for 120 Hz displays.
+- Film mode: 24 → 60 FPS for movies and series on 60 Hz screens (also 23.976 → 59.94), evenly spaced in time.
 
 ## Architecture
 
@@ -118,11 +119,24 @@ if let why = motion.unavailableReason { print("Motion AI off: \(why)") }   // e.
 motion.end()
 ```
 
-- `MotionAI(width:height:rate:)`: `.x2` (one frame per pair, t = 0.5) or `.x4` (t = 0.25, 0.5, 0.75 for 120 Hz).
+- `MotionAI(width:height:rate:)`: `.x2` (one frame per pair, t = 0.5), `.x4` (t = 0.25, 0.5, 0.75 for 120 Hz) or `.film` (24 → 60 FPS, see below).
 - `frame(prev:cur:phase:completion:)`: one made frame at a phase the rate makes. `interpolate(prev:cur:completion:)` is t = 0.5; `interpolate4(prev:cur:completion:)` returns all three 4x frames in order from one pair's work.
 - `shouldShowNative()`: call once per real frame before submitting (the Neural Engine contention guard).
 - `MotionAI.stats`: AI pairs, held pairs by reason, Neural Engine p50 / p95. `MotionAILog.handler` receives the engine's log lines.
 - `MotionAI.loadModel()` loads the model now (blocking); otherwise the first pair starts the load and pairs dissolve until it is ready.
+
+**Film mode (24 → 60 FPS).** 60 / 24 = 2.5, so the made frames alternate between two sets. Number the source frames 0, 1, 2, ... and call `interpolateFilm` for every pair:
+
+```swift
+let motion = MotionAI(width: 1920, height: 1080, rate: .film)!
+// k = index of `prev` in the film
+if k % 2 == 0 { show(prev) }                     // even source frame: shown as is
+motion.interpolateFilm(prev: prev, cur: cur, odd: k % 2 == 1) { frames, error in
+    // even k: t = 0.4 and 0.8; odd k: t = 0.2 and 0.6. Show both, in order, one per 60 Hz refresh.
+}
+```
+
+Five frames per two source frames, all evenly spaced at 1/60 s. Odd source frames are never shown directly (their moment falls between two refreshes). Letterboxed films are fine: pad them to the full frame size the model takes (1920 × 1080).
 
 Frames must be IOSurface-backed, Metal-compatible bi-planar YCbCr `CVPixelBuffer`s, which is what video decoders give you. The completion runs on a Metal callback queue; keep `prev` and `cur` alive until it fires.
 

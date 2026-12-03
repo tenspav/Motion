@@ -16,6 +16,11 @@ import Motion
 // Without a model (MotionAIModel.isBundled false and MFG_AI_MODEL unset) every made frame is a dissolve.
 //
 // usage: motion-bench CLIP.mp4 [--count N] [--start S] [--no-apple]
+//
+// --film (rate .film, 24 -> 60 FPS phases) on a 60 FPS clip: frames i and i+5 are the pair, the real frames i+1..i+4
+// sit at t = 0.2, 0.4, 0.6, 0.8 and score the made frames (even pass: 0.4 / 0.8, odd pass: 0.2 / 0.6). The gap is
+// twice a real 24 FPS step. Compared with the time-weighted blend of the pair.
+// --film-out OUT.mp4 on a 24 FPS clip: the real 24 -> 60 cadence written as a 60 FPS H.264 file to watch.
 
 let args = Array(CommandLine.arguments.dropFirst())
 func opt(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
@@ -28,6 +33,8 @@ guard let path = args.first, !path.hasPrefix("--") else {
 let count = Int(opt("--count") ?? "300") ?? 300
 let start = Double(opt("--start") ?? "0") ?? 0
 let useApple = !args.contains("--no-apple")
+let filmTruth = args.contains("--film")
+let filmOut = opt("--film-out")
 
 /// Blocks until a completion-style call returns.
 func wait<T>(_ body: (@escaping @Sendable (T?, Error?) -> Void) -> Void) -> T? {
@@ -163,6 +170,75 @@ func nextFrame() -> CVPixelBuffer? { output.copyNextSampleBuffer().flatMap { CMS
 
 guard let first = nextFrame() else { print("no frames"); exit(1) }
 let W = CVPixelBufferGetWidth(first), H = CVPixelBufferGetHeight(first)
+if filmTruth || filmOut != nil {
+    guard let m = MotionAI(width: W, height: H, rate: .film) else { print("Motion AI film rate unavailable"); exit(1) }
+    do { try MotionAI.loadModel() } catch { print("Motion AI model: \(error) (made frames will be dissolves)") }
+    try m.start()
+    MotionAI.resetStats()
+    var outcomes: [String: Int] = [:], ms: [Double] = []
+    func film(_ a: CVPixelBuffer, _ b: CVPixelBuffer, odd: Bool) -> [CVPixelBuffer]? {
+        let t0 = CACurrentMediaTime()
+        let o: [CVPixelBuffer]? = wait { (done: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) in
+            m.interpolateFilm(prev: a, cur: b, odd: odd, completion: done)
+        }
+        ms.append((CACurrentMediaTime() - t0) * 1000)
+        outcomes["\(m.lastOutcome)", default: 0] += 1
+        return o
+    }
+    if let filmOut {
+        // 24 -> 60: source k even -> show k, (k,k+1) @ 0.4, 0.8; k odd -> (k,k+1) @ 0.2, 0.6.
+        let url = URL(fileURLWithPath: filmOut); try? FileManager.default.removeItem(at: url)
+        let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let inp = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: W, AVVideoHeightKey: H,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 20_000_000]])
+        inp.expectsMediaDataInRealTime = false
+        let ad = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: inp, sourcePixelBufferAttributes: nil)
+        w.add(inp); w.startWriting(); w.startSession(atSourceTime: .zero)
+        var n: Int64 = 0
+        func put(_ b: CVPixelBuffer) {
+            while !inp.isReadyForMoreMediaData { usleep(1000) }
+            ad.append(b, withPresentationTime: CMTime(value: n, timescale: 60)); n += 1
+        }
+        var a = first, k = 0
+        while k < count, let b = nextFrame() {
+            let odd = k % 2 == 1
+            if !odd { put(a) }
+            for f in film(a, b, odd: odd) ?? [a, a] { put(f) }
+            a = b; k += 1
+        }
+        inp.markAsFinished()
+        let sem = DispatchSemaphore(value: 0); w.finishWriting { sem.signal() }; sem.wait()
+        print("wrote \(filmOut): \(k) source frames -> \(n) frames at 60 FPS")
+    } else {
+        var win: [CVPixelBuffer] = [first]
+        var sBlend = Score(), sMotion = Score(), k = 0
+        while k < count {
+            while win.count < 6, let f = nextFrame() { win.append(f) }
+            guard win.count == 6 else { break }
+            let la = luma(win[0]), lb = luma(win[5])
+            for odd in [false, true] {
+                let ts: [Float] = odd ? [0.2, 0.6] : [0.4, 0.8], idx = odd ? [1, 3] : [2, 4]
+                let outs = film(win[0], win[5], odd: odd)
+                for q in 0..<2 {
+                    let truth = luma(win[idx[q]]), e = edges(truth, W, H), t = ts[q]
+                    let blend = zip(la, lb).map { (1 - t) * $0 + t * $1 }
+                    sBlend.add(blend, truth, e)
+                    sMotion.add(outs.map { luma($0[q]) } ?? blend, truth, e)
+                }
+                k += 1
+            }
+            win.removeFirst(5)
+        }
+        print("=== film phases (t = 0.2 / 0.4 / 0.6 / 0.8 vs real frames, gap 5 frames): \(k) pairs, \(W)x\(H), Motion AI \(MotionAI.version) ===")
+        print("               Y-PSNR    edge PSNR   steady      p50 ms   p95 ms")
+        print("blend (t)    " + sBlend.line)
+        print("Motion AI    " + sMotion.line + String(format: "  %7.2f  %7.2f", percentile(ms, 50), percentile(ms, 95)))
+    }
+    m.end()
+    print("model: \(MotionAI.modelStatus); pairs: " + outcomes.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
+    print("motion-ai: \(MotionAI.stats.summary)")
+    exit(0)
+}
 guard let motion = MotionAI(width: W, height: H) else { print("Motion AI unavailable on this device"); exit(1) }
 do { try MotionAI.loadModel() } catch { print("Motion AI model: \(error) (made frames will be dissolves)") }
 try motion.start()

@@ -2,7 +2,7 @@ import Foundation
 
 /// Motion AI's version (bench header, `MotionAI.version`). Stays `-beta` until the open-data model ships.
 public enum MotionAIVersion {
-    public static let current = "1.0.1-beta"
+    public static let current = "1.1.0-beta"
 }
 
 /// Motion AI log lines (model load, held pairs, the ANE contention guard). Nil (default): no logging.

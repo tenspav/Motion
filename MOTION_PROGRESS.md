@@ -4,9 +4,24 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 
 | Version | Date | Summary |
 |---|---|---|
-| **1.0.1-beta** | 2026-12-03 | iPhone: motion fields copied out of VideoToolbox, a search that never answers is abandoned and the session recreated |
+| 1.0.1-beta | 2026-12-03 | iPhone: motion fields copied out of VideoToolbox, a search that never answers is abandoned and the session recreated |
 | 1.0-beta | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
+
+## Film mode: 24 -> 60 FPS (2026-12-03)
+
+**Why.** Movies and series are 24 FPS (23.976). On a 60 Hz screen the usual 3:2 pulldown shows frames for 50 and 33 ms by turns, which judders on pans. 60 / 24 = 2.5 made frames per source frame, at uneven phases the 2x and 4x modes do not make.
+
+**How.** Output frame n sits at source time 0.4 n. After an even source frame the pair makes t = 0.4 and 0.8; after an odd one, t = 0.2 and 0.6 (the odd source frame itself is not shown). The motion-field stage compiles its per-phase kernels for 0.2, 0.4, 0.6 and 0.8 and runs three passes per pair (the t = 0.5 pass still does the pair work: cut, rejection, HUD state). The refiner's compose already takes any t. 2x and 4x output is unchanged (same skip-one result on a gameplay recording, 38.09 dB both).
+
+**Measured** (MacBook Air M2, 1080p, `motion-bench --film`: on a 60 FPS clip, frames i and i + 5 form the pair and the real frames i + 1 ... i + 4 score t = 0.2 ... 0.8; the gap is twice a real 24 FPS step):
+
+| Clip | Time-weighted blend (Y / edge / steady) | Motion AI (Y / edge / steady) | Made frames, p50 / p95 |
+|---|---|---|---|
+| Handheld camera, 59.94 FPS | 31.72 / 21.45 / 29.92 dB | **34.75 / 23.26 / 32.47 dB** | 14.8 / 18.3 ms |
+| Fast-cut music video, 60 FPS | 24.49 / 15.61 / 22.74 dB | **25.97** / 14.73 / **23.34** dB | 17.4 / 21.3 ms |
+
+A real 24 FPS pair leaves 41.7 ms for the work; the pairs above take under half of it. On a 30 s 23.976 FPS drama scene (letterboxed, padded to 1080p) 710 of 719 pairs were AI frames, 9 were dissolves held for fades. Fast motion with large gaps (the music video's edges) is the weak case, as in the skip-one test.
 
 ## iPhone: no more stalled motion search (2026-12-03)
 

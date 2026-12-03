@@ -83,8 +83,13 @@ final class MotionFieldStage: @unchecked Sendable {
         /// Pop-up guard: the selection with the guard compiled in, used only on pairs over the pan-share gate.
         var selectPop: MTLComputePipelineState? = nil }
     private var pass1: [TPass] = [], pass4: [TPass]?
+    /// Film mode (24 -> 60 FPS): two pass lists, even gaps t = 0.4 / 0.5 / 0.8, odd gaps t = 0.2 / 0.5 / 0.6. The t = 0.5
+    /// pass keeps the pair work (cut, rejection, HUD state); its frame is not shown by a 24 -> 60 caller.
+    private var passFilm: [[TPass]]?
     /// True when the 4x passes were built (init with fourX) and the configuration runs the fused path.
     public var fourX: Bool { pass4 != nil }
+    /// True when the film passes were built (init with film).
+    public var film: Bool { passFilm != nil }
     /// Static HUD state per selection cell (float2: evidence level, mask on), two buffers alternating per pair.
     private let hudS: [MTLBuffer]
     /// Long-term means per guide px (float2): the guide, and its gradient magnitude. A static edge keeps its gradient
@@ -323,7 +328,7 @@ final class MotionFieldStage: @unchecked Sendable {
 
     public convenience init?(width: Int, height: Int) { self.init(size: Size(width, height)) }
 
-    public init?(size: Size, fourX: Bool = false) {
+    public init?(size: Size, fourX: Bool = false, film: Bool = false) {
         guard size.width % 4 == 0, size.height % 4 == 0, size.width <= 3840,
               let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
         self.size = size
@@ -412,16 +417,17 @@ final class MotionFieldStage: @unchecked Sendable {
             psoLNorm = try pso("mfg_lnorm"); psoFadeMix = try pso("mfg_fademix")
             var ng = true; fc.setConstantValue(&ng, type: .bool, index: 41)
             psoUpwarpNG = try pso("mfg_upwarp")
-            if fourX && Self.canFourX {
-                for t: Float in [0.25, 0.75] {
-                    var tv = t, pw = false, g = false
-                    fc.setConstantValue(&tv, type: .float, index: 44); fc.setConstantValue(&pw, type: .bool, index: 45)
-                    fc.setConstantValue(&g, type: .bool, index: 41)
-                    let k = [try pso("mfg_splat"), try pso("mfg_select"), try pso("mfg_gridfix"), try pso("mfg_upwarp")]
-                    extraPop.append(try psoPop())
-                    g = true; fc.setConstantValue(&g, type: .bool, index: 41)
-                    extraPSO.append((t, k + [try pso("mfg_upwarp")]))
-                }
+            let extraT: [Float] = !Self.canFourX ? [] : film ? [0.2, 0.4, 0.6, 0.8] : fourX ? [0.25, 0.75] : []
+            for t in extraT {
+                var tv = t, pw = false, g = false
+                fc.setConstantValue(&tv, type: .float, index: 44); fc.setConstantValue(&pw, type: .bool, index: 45)
+                fc.setConstantValue(&g, type: .bool, index: 41)
+                let k = [try pso("mfg_splat"), try pso("mfg_select"), try pso("mfg_gridfix"), try pso("mfg_upwarp")]
+                extraPop.append(try psoPop())
+                g = true; fc.setConstantValue(&g, type: .bool, index: 41)
+                extraPSO.append((t, k + [try pso("mfg_upwarp")]))
+            }
+            if fourX && !film && Self.canFourX {
                 var th: Float = 0.5, pw = true, g = false
                 fc.setConstantValue(&th, type: .float, index: 44); fc.setConstantValue(&pw, type: .bool, index: 45)
                 fc.setConstantValue(&g, type: .bool, index: 41)
@@ -477,13 +483,13 @@ final class MotionFieldStage: @unchecked Sendable {
         aPre = [p1, p2]; gFlag = gfl; hudAny = ha
         let mid = TPass(t: 0.5, splat: psoSplat, select: psoSelect, gridFix: psoGridFix, upwarp: psoUpwarp, upwarpNG: psoUpwarpNG, spA: s1, spB: s2, selectPop: psoSelectPop)
         pass1 = [mid]
-        if extraPSO.count == 2 {
+        if !extraPSO.isEmpty {
             var q: [TPass] = []
             for (i, (t, k)) in extraPSO.enumerated() {
                 guard let a = dev.makeBuffer(length: s1.length, options: .storageModePrivate), let b = dev.makeBuffer(length: s1.length, options: .storageModePrivate) else { return nil }
                 q.append(TPass(t: t, splat: k[0], select: k[1], gridFix: k[2], upwarp: k[3], upwarpNG: k[4], spA: a, spB: b, selectPop: i < extraPop.count ? extraPop[i] : nil))
             }
-            pass4 = [q[0], mid, q[1]]
+            if q.count == 4 { passFilm = [[q[1], mid, q[3]], [q[0], mid, q[2]]] } else { pass4 = [q[0], mid, q[1]] }
             // Phase split: the t = 0.5 grid stays alive while the t = 0.25 phase runs (own scratch per phase).
             for _ in 0..<2 {
                 guard let x = dev.makeTexture(descriptor: gd), let y = dev.makeTexture(descriptor: gd), let z = dev.makeTexture(descriptor: gd) else { return nil }
@@ -554,6 +560,16 @@ final class MotionFieldStage: @unchecked Sendable {
                            completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) -> Admission {
         guard let p4 = pass4 else { completion(nil, Self.err("4x passes not built")); return .accepted }
         return submit(prev: prev, cur: cur, passes: p4, onPhase: onPhase, completion: completion)
+    }
+
+    /// Film mode (24 -> 60 FPS, init with film: true): one pair's work makes three frames, in t order. `odd` false (the
+    /// gap after an even source frame): t = 0.4, 0.5, 0.8; `odd` true: t = 0.2, 0.5, 0.6. A 24 -> 60 caller shows the
+    /// even source frame, then frames 0 and 2 of the even gap, then frames 0 and 2 of the odd gap (the odd source
+    /// frame itself is never on screen: 60 / 24 = 2.5 output frames per source frame).
+    public func trySubmitFilm(prev: CVPixelBuffer, cur: CVPixelBuffer, odd: Bool,
+                              completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) -> Admission {
+        guard let pf = passFilm else { completion(nil, Self.err("film passes not built")); return .accepted }
+        return submit(prev: prev, cur: cur, passes: pf[odd ? 1 : 0], completion: completion)
     }
     /// True when 4x phases are delivered one by one (`onPhase` before the completion).
     public var phasesSplit: Bool { pass4 != nil && Self.phaseSplit && !Self.profile && gridMid4.count == 2 }
@@ -905,7 +921,7 @@ final class MotionFieldStage: @unchecked Sendable {
         // subtitle guard (seeds, grouped mask, warp grids) goes to the deferred fallback warp buffer and the HUD means
         // update to a buffer committed once the pair is decided; neither feeds the selection or the grid fix.
         let np = j.passes.count
-        let phased = np == 3 && Self.phaseSplit && !prof && gridMid4.count == 2
+        let phased = np == 3 && j.passes[0].t == 0.25 && Self.phaseSplit && !prof && gridMid4.count == 2
         let aiPath = Self.splat && Self.grid > 1 && Self.fuse && Self.refinePasses == 0 && !Self.smooth && Self.debugView == 0
         var aiBegun = false, aiAsked = false, glyphDefer = false, emaDefer = false
         var aiIn: (ri: MotionRefineInputs, outs: [CVPixelBuffer])?
@@ -1134,7 +1150,8 @@ final class MotionFieldStage: @unchecked Sendable {
             let t = tg[ObjectIdentifier(j.passes[0].upwarp)] ?? MTLSize(width: 16, height: 16, depth: 1)
             var n = SIMD4<UInt32>(UInt32((guide.width + t.width - 1) / t.width), UInt32(t.height), UInt32(wsplit), UInt32(guide.height))
             // VideoToolbox candidates' largest |dy| (1/16 guide px) and the largest phase share (1/16).
-            var rr = SIMD2<UInt32>(UInt32((max(Self.maxAbsY(vBpb), vApb.map(Self.maxAbsY) ?? 0) * 16).rounded(.up)), np == 3 ? 12 : 8)
+            let share = j.passes.map { max($0.t, 1 - $0.t) }.max() ?? 0.5                 // 0.5 -> 8, 0.75 -> 12, 0.8 -> 13
+            var rr = SIMD2<UInt32>(UInt32((max(Self.maxAbsY(vBpb), vApb.map(Self.maxAbsY) ?? 0) * 16).rounded(.up)), UInt32((share * 16).rounded(.up)))
             e.setComputePipelineState(psoGArgs)
             e.setBuffer(gAny, offset: 0, index: 0); e.setBuffer(gArgs, offset: 0, index: 1); e.setBytes(&n, length: 16, index: 2)
             e.setBytes(&rr, length: 8, index: 3)

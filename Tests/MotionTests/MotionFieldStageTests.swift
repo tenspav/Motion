@@ -88,6 +88,28 @@ final class MotionFieldStageTests: XCTestCase {
         return made
     }
 
+    /// Film mode (24 -> 60 FPS): each pass list makes three frames in t order, and the outer phases differ.
+    func testFilmPassesMakeThreeFrames() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        let m = try XCTUnwrap(MotionFieldStage(size: MotionFieldStage.Size(Self.w, Self.h), film: true))
+        XCTAssertTrue(m.film)
+        XCTAssertFalse(m.fourX)
+        try m.start(); defer { m.end() }
+        let a = Self.frame(dx: 0), b = Self.frame(dx: Self.shift)
+        for odd in [false, true] {
+            let done = expectation(description: "film frames")
+            nonisolated(unsafe) var out: [CVPixelBuffer]?
+            nonisolated(unsafe) var err: Error?
+            _ = m.trySubmitFilm(prev: a, cur: b, odd: odd) { o, e in out = o; err = e; done.fulfill() }
+            wait(for: [done], timeout: 10)
+            XCTAssertNil(err)
+            let o = try XCTUnwrap(out)
+            XCTAssertEqual(o.count, 3)
+            for f in o { XCTAssertEqual(CVPixelBufferGetWidth(f), Self.w); XCTAssertEqual(CVPixelBufferGetHeight(f), Self.h) }
+            if m.lastOutcome == .made { XCTAssertNotEqual(Self.digest(o[0]), Self.digest(o[2]), "t = \(odd ? 0.2 : 0.4) and \(odd ? 0.6 : 0.8) came out the same") }
+        }
+    }
+
     func testPanMakesAFrame() throws {
         _ = try run(refiner: nil)
     }
