@@ -8,6 +8,20 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 | 1.0-beta | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
 
+## 4K frames (2026-12-03)
+
+**How.** The model is convolutions only (no reshape, no fixed-size op), so its weights work at any raster. Its spec stores the 1080p raster (135 x 240 cells) in the feature descriptions and in every tensor type of the program. On load, `MotionAIModel` writes a copy of the package with those sizes changed to the session's (270 x 480 for 4K), compiles it and caches it. Both sizes are two-byte varints, so no message length changes; the result reshapes back to the original byte for byte. Any frame of at least 1024 px a side (cells >= 128) works this way, 1440p included. The AI's grace after the stage's decision grows with the frame (4K: x 2.5).
+
+**Measured** (MacBook Air M2, a 3840 x 2160 59.94 FPS handheld clip):
+
+| Mode | Blend (Y / edge / steady) | Motion AI (Y / edge / steady) | AI pairs | Made frames, p50 / p95 |
+|---|---|---|---|---|
+| 2x skip-one | 33.36 / 19.25 / 28.56 dB | **41.38 / 25.43 / 38.14 dB** | 120 / 120 | 31.6 / 45.2 ms |
+| Film 60 phases | 31.92 / 19.36 / 30.20 dB | **35.75 / 21.09 / 33.26 dB** | 67 / 70 | 51.2 / 123.6 ms |
+| Film 120 phases | 32.50 / 20.44 / 32.55 dB | **35.22 / 21.89 / 34.32 dB** | 60 / 70 (9 fades) | 50.8 / 257.7 ms |
+
+Neural Engine 2.7 to 3.7 ms per pair (p50). On this M2 only 2x keeps close to real time at 4K; the film modes take longer than a 24 FPS frame (41.7 ms), so they suit faster chips or offline conversion. 1080p is unchanged (38.09 dB skip-one).
+
 ## Film 120: 24 -> 120 FPS (2026-12-03)
 
 **How.** 120 / 24 = 5: every source frame is shown, then the frames at t = 0.2, 0.4, 0.6 and 0.8. One pair's work now runs five passes (0.2, 0.4, 0.5, 0.6, 0.8; the t = 0.5 pass keeps the pair work and its frame is not shown). The phase-own grid scratch and the refiner's per-frame slots went from three to five; the Neural Engine prediction is still one per pair. 2x (38.09 dB) and film 60 (34.74 dB) are unchanged.

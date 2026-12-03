@@ -31,6 +31,20 @@ final class MotionAIRefiner: @unchecked Sendable {
     private enum State { case idle, loading, ready(MotionAIRefiner), failed(String) }
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var state: State = .idle
+    /// The raster (frame size / 8) the next load is for; nil = the model's own (1920 x 1080 for the bundled one).
+    nonisolated(unsafe) private static var wanted: (w: Int, h: Int)?
+
+    /// A session at `width` x `height` is about to run: the model is loaded for that size (the bundled model is pure
+    /// convolution, so `MotionAIModel` reshapes its inputs; any size of at least 1024 x 1024 up to the stage's limit,
+    /// both multiples of 8, plus the model's own). A loaded model of another size is dropped and reloaded.
+    static func want(width: Int, height: Int) {
+        guard width % 8 == 0, height % 8 == 0 else { return }
+        stateLock.withLock {
+            let w = (width / 8, height / 8)
+            wanted = w
+            if case .ready(let r) = state, r.RW != w.0 || r.RH != w.1 { state = .idle }
+        }
+    }
 
     /// The shared refiner when it is loaded for this device; the first call starts the load (nil until ready).
     static func shared(device: MTLDevice) -> MotionAIRefiner? {
@@ -40,10 +54,11 @@ final class MotionAIRefiner: @unchecked Sendable {
         case .loading, .failed: return nil
         case .idle:
             state = .loading
+            let raster = wanted
             DispatchQueue.global(qos: .userInitiated).async {
                 let t0 = CACurrentMediaTime()
                 do {
-                    let r = try MotionAIRefiner(device: device)
+                    let r = try MotionAIRefiner(device: device, raster: raster)
                     stateLock.withLock { state = .ready(r) }
                     log(String(format: "motion-ai: %@ ready in %.0f ms (raster %dx%d, contract %@, live %@)", r.modelURL.lastPathComponent,
                                (CACurrentMediaTime() - t0) * 1000, r.RW, r.RH, LayeredMixAdapter.contract, r.live ? "yes" : "no"))
@@ -163,9 +178,11 @@ final class MotionAIRefiner: @unchecked Sendable {
     /// Grace after the motion-field stage decided the pair (its selections and grid fixes retired), MFG_AI_BUDGET ms:
     /// AI frames not done by then give way to the dissolve. The AI still has its resolve and composes to do at that
     /// point (about 2 ms of GPU at 2x, 5 at 4x on an M2).
-    static func budgetMs(phases: Int) -> Double {
+    /// Larger frames: the composes scale with the pixels, the grace with half of that (4K: x 2.5).
+    static func budgetMs(phases: Int, cells: Int = 240 * 135) -> Double {
         if let b = Double(ProcessInfo.processInfo.environment["MFG_AI_BUDGET"] ?? "") { return b }
-        return phases >= 5 ? 16 : phases == 3 ? 12 : 6
+        let scale = 1 + 0.5 * max(0, Double(cells) / Double(240 * 135) - 1)
+        return (phases >= 5 ? 16 : phases == 3 ? 12 : 6) * scale
     }
 
     // MARK: instance
@@ -222,9 +239,9 @@ final class MotionAIRefiner: @unchecked Sendable {
         }
     }
 
-    private init(device: MTLDevice) throws {
+    private init(device: MTLDevice, raster: (w: Int, h: Int)?) throws {
         guard let src = MotionAIModel.url() else { throw Failure("\(MotionAIModel.name) not found (no model in Resources/, MFG_AI_MODEL unset)") }
-        let url = try MotionAIModel.compiled(src)
+        let url = try MotionAIModel.compiled(src, raster: raster)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
         cfg.allowLowPrecisionAccumulationOnGPU = true
@@ -701,7 +718,7 @@ final class MotionAIHook: MotionPairRefiner, @unchecked Sendable {
     func refine(pair: Int, deliver: @escaping @Sendable (Bool) -> Void) {
         let (r, pr, n): (MotionAIRefiner?, MotionAIRefiner.PairRun?, Int) = lock.withLock { let x = (held, run, phases); held = nil; inputs = nil; run = nil; return x }
         guard let pr else { r?.release(); return deliver(false) }
-        pr.wait(graceMs: MotionAIRefiner.budgetMs(phases: n), pair: pair) { ok in
+        pr.wait(graceMs: MotionAIRefiner.budgetMs(phases: n, cells: r.map { $0.RW * $0.RH } ?? 240 * 135), pair: pair) { ok in
             if ok { MotionAIRefiner.delivered() }
             deliver(ok)
         }

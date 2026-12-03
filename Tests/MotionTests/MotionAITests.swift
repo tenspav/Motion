@@ -78,6 +78,22 @@ final class MotionAITests: XCTestCase {
         XCTAssertNoThrow(try LayeredMixAdapter(device: d))
     }
 
+    // MARK: reshaping
+
+    /// The bundled model reshapes to 4K and back byte for byte; sizes under 1024 px a side are refused.
+    func testModelReshape() throws {
+        guard let u = MotionAIModel.bundledURL, u.pathExtension == "mlpackage" else { throw XCTSkip("no bundled .mlpackage") }
+        let d = try Data(contentsOf: u.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel"))
+        let own = try XCTUnwrap(MotionAIModel.nativeRaster(d))
+        XCTAssertEqual(own.w, 240); XCTAssertEqual(own.h, 135)
+        let big = try MotionAIModel.reshaped(d, from: own, to: (480, 270))
+        XCTAssertEqual(big.count, d.count)
+        let r = try XCTUnwrap(MotionAIModel.nativeRaster(big))
+        XCTAssertEqual(r.w, 480); XCTAssertEqual(r.h, 270)
+        XCTAssertEqual(try MotionAIModel.reshaped(big, from: r, to: own), d)
+        XCTAssertThrowsError(try MotionAIModel.reshaped(d, from: own, to: (80, 45)))
+    }
+
     // MARK: no model
 
     /// Without a model every pair is the plain dissolve of A and B, and the session says why.
