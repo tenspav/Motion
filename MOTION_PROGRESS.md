@@ -4,8 +4,15 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 
 | Version | Date | Summary |
 |---|---|---|
-| **1.0-beta** | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
+| **1.0.1-beta** | 2026-12-03 | iPhone: motion fields copied out of VideoToolbox, a search that never answers is abandoned and the session recreated |
+| 1.0-beta | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
+
+## iPhone: no more stalled motion search (2026-12-03)
+
+**Problem.** On iPhone the engine stopped making frames a few seconds in: every pair timed out and the caller turned frame generation off. The motion vector buffers returned by VideoToolbox were kept past the search (for the pair's fields and the next pair's seeds), which held VideoToolbox's own small output pool; the next search then waited for a free buffer forever. Macs have a larger pool, so it never showed there.
+
+**Fix.** The vectors are copied into the engine's own buffer pool right away (a few thousand vectors, microseconds). As a safety net, a pair still inside the search 250 ms after its deadline is abandoned, a fresh `VTMotionEstimationSession` is created and the engine continues (`searchRecoveries`, `onEvent` report it). Made frames are byte-identical to 1.0-beta on Mac at 2x and 4x, and timing is unchanged.
 
 ## Public package: Motion AI only (2026-12-01)
 

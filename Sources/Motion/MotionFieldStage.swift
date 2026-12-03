@@ -51,7 +51,8 @@ final class MotionFieldStage: @unchecked Sendable {
     /// run after all three selections (the deferred warp buffer).
     private var gridAlt4: [MTLTexture] = []
     private var cache: CVMetalTextureCache?
-    private let session: VTMotionEstimationSession
+    /// Owner queue. Replaced by `recoverSearch` when a search never answered.
+    private var session: VTMotionEstimationSession
     private var guidePool: CVPixelBufferPool?
     private var outPool: CVPixelBufferPool?
     private var outFormat: OSType = 0
@@ -284,6 +285,14 @@ final class MotionFieldStage: @unchecked Sendable {
         aiTraceLock.withLock { aiTraceRows[pair, default: [:]][key] = t }
     }
     /// Bench: every pair's milestones (ms after its submit) as CSV rows `pair,key,ms`.
+    /// Every mark of pairs >= `from`, ms after that pair's earliest mark (dev self-test: a pair that never got far).
+    public static func aiTraceRaw(from: Int) -> [String] {
+        let rows = aiTraceLock.withLock { aiTraceRows }
+        return rows.filter { $0.key >= from }.sorted(by: { $0.key < $1.key }).map { p, r in
+            let t0 = r.values.min() ?? 0
+            return "\(p): " + r.sorted(by: { $0.value < $1.value }).map { String(format: "%@ %.1f", $0.key as NSString, ($0.value - t0) * 1000) }.joined(separator: ", ")
+        }
+    }
     public static func aiTraceCSV() -> String {
         let rows = aiTraceLock.withLock { aiTraceRows }
         var out = "pair,key,ms\n"
@@ -569,6 +578,13 @@ final class MotionFieldStage: @unchecked Sendable {
                 // starts fresh (its seeds would come from fields this pair may not have finished).
                 generation &+= 1; hasPrev = false; hudClear = true
                 j.deliver(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT), userInfo: [NSLocalizedDescriptionKey: "pair timed out"]))
+                // Still inside the VideoToolbox search well past the deadline: it may never answer (iPhone, 2026-12-01).
+                // Free the slot and start a fresh search session instead of holding the engine for good.
+                owner.asyncAfter(deadline: .now() + .milliseconds(Self.searchAbandonMs)) { [self] in
+                    guard j.abandonIfSearching() else { return }
+                    recoverSearch()
+                    j.release()
+                }
             }
             prepare(j, tIn)
         }
@@ -642,19 +658,20 @@ final class MotionFieldStage: @unchecked Sendable {
                         async let fB = ses.motion(of: rb, comparedTo: ra)
                         if first { j.cut = Self.cutScore(gA, gB); plan() }  // while the search runs
                         let mb = try await fB
-                        mb.motionVector.withUnsafeBuffer { j.vB = $0 }
+                        j.vB = mb.motionVector.withUnsafeBuffer { Self.ownedField($0) }
                         stats()
                     } else {
                         async let fB = ses.motion(of: rb, comparedTo: ra)   // B(p) ≈ A(p + vB)
                         async let fA = ses.motion(of: ra, comparedTo: rb)   // A(p) ≈ B(p + vA)
                         if first { j.cut = Self.cutScore(gA, gB); plan() }  // while the searches run
                         let mb = try await fB
-                        mb.motionVector.withUnsafeBuffer { j.vB = $0 }
+                        j.vB = mb.motionVector.withUnsafeBuffer { Self.ownedField($0) }
                         stats()
                         let ma = try await fA
-                        ma.motionVector.withUnsafeBuffer { j.vA = $0 }
+                        j.vA = ma.motionVector.withUnsafeBuffer { Self.ownedField($0) }
                     }
                 }
+                if Self.simHang == j.index { try? await Task.sleep(nanoseconds: 3_000_000_000) }   // bench: a search that hangs
                 do {
                     try await search(rb, first: true)
                     if let p = j.fade, p.trigger && !p.whole && Self.fadeNorm, let gn = await normalizeGuide(gB, p) {
@@ -663,6 +680,7 @@ final class MotionFieldStage: @unchecked Sendable {
                     }
                 } catch { j.error = error }
                 let tm1 = CACurrentMediaTime()
+                guard j.searchDone() else { return }                  // abandoned (recoverSearch): its slot is free already
                 Self.aiMark(j.index, "vt.e", tm1)
                 if Self.trace { Self.phase.append(((tg1 - tg0) * 1000, (tm1 - tg1) * 1000)) }
                 if j.arrive() { owner.async { [self] in run(j) } }
@@ -716,7 +734,16 @@ final class MotionFieldStage: @unchecked Sendable {
         /// Fade guard: the pair's brightness plan (set before the motion search) and B's normalized guide, if any.
         var fade: FadePlan?
         var gbN: CVPixelBuffer?
-        private var pending = 2, delivered = false, isRetired = false
+        private var pending = 2, delivered = false, isRetired = false, searching = true, abandoned = false
+        /// The motion search answered (false: the pair was abandoned meanwhile; drop its result).
+        func searchDone() -> Bool { lock.lock(); defer { lock.unlock() }; searching = false; return !abandoned }
+        /// Still waiting on VideoToolbox (no GPU work of this pair can be pending): retire it without its result.
+        func abandonIfSearching() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard searching, !isRetired else { return false }
+            abandoned = true; isRetired = true
+            return true
+        }
         private let lock = NSLock()
         init(prev: CVPixelBuffer, cur: CVPixelBuffer, passes: [TPass], done: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) {
             self.prev = prev; self.cur = cur; self.passes = passes; self.done = done
@@ -1891,6 +1918,57 @@ final class MotionFieldStage: @unchecked Sendable {
     }
 
     // MARK: hard scene cuts
+
+    // MARK: motion search recovery
+
+    /// A pair still in its VideoToolbox search this long after the watchdog fired is abandoned (`recoverSearch`).
+    nonisolated(unsafe) static var searchAbandonMs = 250
+    /// Bench (MFG_VT_HANG=N): pair N's search does not answer for 3 s.
+    static let simHang = Int(ProcessInfo.processInfo.environment["MFG_VT_HANG"] ?? "") ?? -1
+    /// Searches abandoned so far (process-wide), and a hook for the app log.
+    nonisolated(unsafe) public static var searchRecoveries = 0
+    nonisolated(unsafe) public static var onEvent: (@Sendable (String) -> Void)?
+    /// Owner queue: a new VTMotionEstimationSession with the same settings (the old one is left to finish or not).
+    private func recoverSearch() {
+        Self.searchRecoveries += 1
+        let ok: Bool
+        if let s = try? VTMotionEstimationSession(width: UInt32(guide.width), height: UInt32(guide.height),
+                                                  motionVectorSize: Self.smallBlocks ? .blockSize4x4 : .blockSize16x16,
+                                                  useMultiPassSearch: Self.multiPass, label: "Motion") { session = s; ok = true } else { ok = false }
+        generation &+= 1; hasPrev = false; last = nil
+        Self.onEvent?("motion: search did not answer; \(ok ? "new" : "could not create a new") VideoToolbox session (\(Self.searchRecoveries) this run)")
+    }
+
+    // MARK: VideoToolbox fields we own
+
+    /// The motion vector buffer is VideoToolbox's, valid only inside `withUnsafeBuffer`. Keeping it (the pair's fields,
+    /// temporal seeds) held VT's own small output pool: on iPhone the next search then waited for a free buffer forever
+    /// (the pair wedged, FrameGen turned off after three). A copy into our pool (a few thousand vectors, microseconds).
+    static func ownedField(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src), fmt = CVPixelBufferGetPixelFormatType(src)
+        let pool: CVPixelBufferPool? = fieldPoolLock.withLock {
+            if let p = fieldPool, fieldPoolKey == [w, h, Int(fmt)] { return p }
+            var p: CVPixelBufferPool?
+            let a: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: fmt, kCVPixelBufferWidthKey as String: w,
+                                    kCVPixelBufferHeightKey as String: h, kCVPixelBufferMetalCompatibilityKey as String: true,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            CVPixelBufferPoolCreate(nil, nil, a as CFDictionary, &p)
+            fieldPool = p; fieldPoolKey = [w, h, Int(fmt)]
+            return p
+        }
+        var dst: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst) == kCVReturnSuccess, let dst else { return nil }
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(dst, []); CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        guard let s = CVPixelBufferGetBaseAddress(src), let d = CVPixelBufferGetBaseAddress(dst) else { return nil }
+        let rs = CVPixelBufferGetBytesPerRow(src), rd = CVPixelBufferGetBytesPerRow(dst), n = min(rs, rd)
+        for y in 0..<h { memcpy(d.advanced(by: y * rd), s.advanced(by: y * rs), n) }
+        CVBufferPropagateAttachments(src, dst)
+        return dst
+    }
+    private static let fieldPoolLock = NSLock()
+    nonisolated(unsafe) private static var fieldPool: CVPixelBufferPool?
+    nonisolated(unsafe) private static var fieldPoolKey: [Int] = []
 
     /// Bench: one line per pair with the cut evidence (MFG_CUTLOG=1).
     nonisolated(unsafe) static var cutLog = ProcessInfo.processInfo.environment["MFG_CUTLOG"] == "1"
@@ -3885,3 +3963,4 @@ struct MotionRefineInputs: @unchecked Sendable {
     public var phases: [Float]
     public var tenBit: Bool { yA.pixelFormat == .r16Unorm }
 }
+
