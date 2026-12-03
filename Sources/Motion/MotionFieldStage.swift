@@ -86,10 +86,14 @@ final class MotionFieldStage: @unchecked Sendable {
     /// Film mode (24 -> 60 FPS): two pass lists, even gaps t = 0.4 / 0.5 / 0.8, odd gaps t = 0.2 / 0.5 / 0.6. The t = 0.5
     /// pass keeps the pair work (cut, rejection, HUD state); its frame is not shown by a 24 -> 60 caller.
     private var passFilm: [[TPass]]?
+    /// Film 120 (24 -> 120 FPS): t = 0.2, 0.4, 0.5, 0.6, 0.8 per pair (0.5 does the pair work and is not shown).
+    private var passFilm120: [TPass]?
     /// True when the 4x passes were built (init with fourX) and the configuration runs the fused path.
     public var fourX: Bool { pass4 != nil }
     /// True when the film passes were built (init with film).
     public var film: Bool { passFilm != nil }
+    /// True when the 24 -> 120 FPS passes were built (init with film120).
+    public var film120: Bool { passFilm120 != nil }
     /// Static HUD state per selection cell (float2: evidence level, mask on), two buffers alternating per pair.
     private let hudS: [MTLBuffer]
     /// Long-term means per guide px (float2): the guide, and its gradient magnitude. A static edge keeps its gradient
@@ -328,7 +332,7 @@ final class MotionFieldStage: @unchecked Sendable {
 
     public convenience init?(width: Int, height: Int) { self.init(size: Size(width, height)) }
 
-    public init?(size: Size, fourX: Bool = false, film: Bool = false) {
+    public init?(size: Size, fourX: Bool = false, film: Bool = false, film120: Bool = false) {
         guard size.width % 4 == 0, size.height % 4 == 0, size.width <= 3840,
               let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
         self.size = size
@@ -417,7 +421,7 @@ final class MotionFieldStage: @unchecked Sendable {
             psoLNorm = try pso("mfg_lnorm"); psoFadeMix = try pso("mfg_fademix")
             var ng = true; fc.setConstantValue(&ng, type: .bool, index: 41)
             psoUpwarpNG = try pso("mfg_upwarp")
-            let extraT: [Float] = !Self.canFourX ? [] : film ? [0.2, 0.4, 0.6, 0.8] : fourX ? [0.25, 0.75] : []
+            let extraT: [Float] = !Self.canFourX ? [] : film || film120 ? [0.2, 0.4, 0.6, 0.8] : fourX ? [0.25, 0.75] : []
             for t in extraT {
                 var tv = t, pw = false, g = false
                 fc.setConstantValue(&tv, type: .float, index: 44); fc.setConstantValue(&pw, type: .bool, index: 45)
@@ -427,7 +431,7 @@ final class MotionFieldStage: @unchecked Sendable {
                 g = true; fc.setConstantValue(&g, type: .bool, index: 41)
                 extraPSO.append((t, k + [try pso("mfg_upwarp")]))
             }
-            if fourX && !film && Self.canFourX {
+            if fourX && !film && !film120 && Self.canFourX {
                 var th: Float = 0.5, pw = true, g = false
                 fc.setConstantValue(&th, type: .float, index: 44); fc.setConstantValue(&pw, type: .bool, index: 45)
                 fc.setConstantValue(&g, type: .bool, index: 41)
@@ -489,9 +493,12 @@ final class MotionFieldStage: @unchecked Sendable {
                 guard let a = dev.makeBuffer(length: s1.length, options: .storageModePrivate), let b = dev.makeBuffer(length: s1.length, options: .storageModePrivate) else { return nil }
                 q.append(TPass(t: t, splat: k[0], select: k[1], gridFix: k[2], upwarp: k[3], upwarpNG: k[4], spA: a, spB: b, selectPop: i < extraPop.count ? extraPop[i] : nil))
             }
-            if q.count == 4 { passFilm = [[q[1], mid, q[3]], [q[0], mid, q[2]]] } else { pass4 = [q[0], mid, q[1]] }
-            // Phase split: the t = 0.5 grid stays alive while the t = 0.25 phase runs (own scratch per phase).
-            for _ in 0..<2 {
+            if q.count == 4 {
+                if film { passFilm = [[q[1], mid, q[3]], [q[0], mid, q[2]]] }
+                if film120 { passFilm120 = [q[0], q[1], mid, q[2], q[3]] }
+            } else { pass4 = [q[0], mid, q[1]] }
+            // Phase split / refiner: every phase but t = 0.5 keeps its own grid scratch (t = 0.5 uses the engine's).
+            for _ in 0..<q.count {
                 guard let x = dev.makeTexture(descriptor: gd), let y = dev.makeTexture(descriptor: gd), let z = dev.makeTexture(descriptor: gd) else { return nil }
                 gridMid4.append(x); gridFix4.append(y); gridAlt4.append(z)
             }
@@ -570,6 +577,14 @@ final class MotionFieldStage: @unchecked Sendable {
                               completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) -> Admission {
         guard let pf = passFilm else { completion(nil, Self.err("film passes not built")); return .accepted }
         return submit(prev: prev, cur: cur, passes: pf[odd ? 1 : 0], completion: completion)
+    }
+
+    /// Film 120 (24 -> 120 FPS, init with film120: true): five frames from one pair's work, t = 0.2, 0.4, 0.5, 0.6, 0.8
+    /// in that order. A 24 -> 120 caller shows each source frame, then frames 0, 1, 3 and 4 (t = 0.5 is not on the
+    /// 1/120 s grid; it is made because that pass does the pair work).
+    public func trySubmitFilm120(prev: CVPixelBuffer, cur: CVPixelBuffer, completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) -> Admission {
+        guard let pf = passFilm120 else { completion(nil, Self.err("film 120 passes not built")); return .accepted }
+        return submit(prev: prev, cur: cur, passes: pf, completion: completion)
     }
     /// True when 4x phases are delivered one by one (`onPhase` before the completion).
     public var phasesSplit: Bool { pass4 != nil && Self.phaseSplit && !Self.profile && gridMid4.count == 2 }
@@ -946,7 +961,7 @@ final class MotionFieldStage: @unchecked Sendable {
             (fadeOK, aiFadeHold) = Self.aiFadeStep(mode: Self.aiFadeMode, fadePair: fadePlan != nil, hold: aiFadeHold, holdN: Self.aiFadeHoldN)
             if !fadeOK { refiner?.fadeHeld(pair: j.index) }   // counted apart; an exclusive refiner's pair dissolves
             aiBegun = fadeOK && refiner?.begin(pair: j.index, device: device, width: size.width, height: size.height, phases: np,
-                                     eligible: (np == 1 || (np == 3 && gridMid4.count == 2 && gridAlt4.count == 2)) && !phased && aiPath && !prof
+                                     eligible: (np == 1 || (np >= 3 && gridMid4.count >= np - 1 && gridAlt4.count >= np - 1)) && !phased && aiPath && !prof
                                          && ((Self.trace ? Self.fieldDump : nil) == nil || Self.refineWhileDumping)) ?? false
             if aiBegun, let r = refiner {
                 // The refiner's outputs and inputs; its pack's first part (everything but the anchor candidates) in a
@@ -1345,6 +1360,7 @@ final class MotionFieldStage: @unchecked Sendable {
         var midLater: [(pi: Int, s: MTLTexture)] = []
         if Self.splat && np == 3 && Self.splat3, let k3 = psoSplat3 { splat3Pass(j.passes, k3) }
         let splatEach = Self.splat && !(np == 3 && Self.splat3 && psoSplat3 != nil)
+        let midIndex = j.passes.firstIndex { $0.t == 0.5 } ?? 0
         if phased {
             if splatEach { for tp in j.passes { splatPass(tp) } }
             let s1 = selectPass(j.passes[1], gridMid, gridFix, after: afterSel(false))
@@ -1371,8 +1387,9 @@ final class MotionFieldStage: @unchecked Sendable {
                 if splatEach { splatPass(tp) }
                 // With the refiner at 4x each phase keeps its own grid scratch until the deferred warps (t = 0.5 the
                 // engine's own, as MFG_PHASE does).
-                let own = refining != nil && np == 3 && pi != 1
-                let gs = own ? (gridMid4[pi / 2], gridFix4[pi / 2], gridAlt4[pi / 2]) : (gridMid, gridFix, gridAlt)
+                let own = refining != nil && np >= 3 && tp.t != 0.5
+                let slot = pi < midIndex ? pi : pi - 1                      // 4x / film: 0 -> 0, 2 -> 1; film 120: 0, 1, -, 2, 3
+                let gs = own ? (gridMid4[slot], gridFix4[slot], gridAlt4[slot]) : (gridMid, gridFix, gridAlt)
                 let s = selectPass(tp, gs.0, gs.1, alt: gs.2, after: afterSel(pi == np - 1))
                 if glyph && pi == 0 && !reo { gfinalPass() }
                 dumpSel(tp, s)

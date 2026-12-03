@@ -22,8 +22,9 @@ import Metal
 public final class MotionAI: @unchecked Sendable {
     /// Frames made per real pair: one (t = 0.5, 30 -> 60 FPS), three (t = 0.25, 0.5, 0.75, 30 -> 120 FPS), or the
     /// film cadence (24 -> 60 FPS, also 23.976 -> 59.94): two shown frames per pair, t = 0.4 / 0.8 after an even
-    /// source frame and t = 0.2 / 0.6 after an odd one (`interpolateFilm`).
-    public enum Rate: Sendable { case x2, x4, film }
+    /// source frame and t = 0.2 / 0.6 after an odd one (`interpolateFilm`), or film 120 (24 -> 120 FPS, also
+    /// 23.976 -> 119.88): four shown frames per pair, t = 0.2, 0.4, 0.6, 0.8.
+    public enum Rate: Sendable { case x2, x4, film, film120 }
     /// What the last completed pair produced.
     public enum Outcome: Sendable {
         /// Motion AI's own frame(s).
@@ -43,8 +44,9 @@ public final class MotionAI: @unchecked Sendable {
     /// Nil when there is no Metal device, the size is not a multiple of 4 or wider than 3840, or the 4x / film passes
     /// cannot be built.
     public init?(width: Int, height: Int, rate: Rate = .x2) {
-        guard let s = MotionFieldStage(size: MotionFieldStage.Size(width, height), fourX: rate == .x4, film: rate == .film),
-              rate != .film || s.film else { return nil }
+        guard let s = MotionFieldStage(size: MotionFieldStage.Size(width, height), fourX: rate == .x4, film: rate == .film,
+                                         film120: rate == .film120),
+              rate != .film || s.film, rate != .film120 || s.film120 else { return nil }
         self.width = width; self.height = height; self.rate = rate
         stage = s
         stage.refiner = hook
@@ -96,8 +98,8 @@ public final class MotionAI: @unchecked Sendable {
     /// The made frame at t = 0.5 between `prev` and `cur` (rate `.x2` or `.x4`). Asynchronous; one pair at a time: a
     /// call while a pair is in flight completes at once with a busy error (`MotionAI.isBusy`).
     public func interpolate(prev: CVPixelBuffer, cur: CVPixelBuffer, completion: @escaping @Sendable (CVPixelBuffer?, Error?) -> Void) {
-        if rate == .film {
-            filmSubmit(prev: prev, cur: cur, odd: false) { outs, err in completion(outs.map { $0[1] }, err) }
+        if rate == .film || rate == .film120 {
+            filmSubmit(prev: prev, cur: cur, odd: false) { outs, err in completion(outs.map { $0[$0.count / 2] }, err) }
         } else if rate == .x4 {
             stage.interpolate4(prev: prev, cur: cur) { outs, err in completion(outs.map { $0[1] }, err) }
         } else {
@@ -112,25 +114,36 @@ public final class MotionAI: @unchecked Sendable {
     /// source frame (0, 2, 4, ...: show `prev`, then t = 0.4 and 0.8), true when it is odd (do not show `prev`; show
     /// t = 0.2 and 0.6). Five output frames per two source frames, evenly spaced in time. At a cut or an unreliable
     /// pair both frames are `prev` repeated.
+    ///
+    /// Rate `.film120` (24 -> 120 FPS): show every source frame, then the four frames this returns (t = 0.2, 0.4, 0.6,
+    /// 0.8, in order, one per 120 Hz refresh); `odd` is ignored.
     public func interpolateFilm(prev: CVPixelBuffer, cur: CVPixelBuffer, odd: Bool, completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) {
-        filmSubmit(prev: prev, cur: cur, odd: odd) { outs, err in completion(outs.map { [$0[0], $0[2]] }, err) }
+        filmSubmit(prev: prev, cur: cur, odd: odd) { outs, err in
+            completion(outs.map { $0.count == 5 ? [$0[0], $0[1], $0[3], $0[4]] : [$0[0], $0[2]] }, err)
+        }
     }
     private func filmSubmit(prev: CVPixelBuffer, cur: CVPixelBuffer, odd: Bool, completion: @escaping @Sendable ([CVPixelBuffer]?, Error?) -> Void) {
-        guard rate == .film else {
-            return completion(nil, NSError(domain: "Motion", code: 4, userInfo: [NSLocalizedDescriptionKey: "film frames need rate .film"]))
+        let a: MotionFieldStage.Admission
+        switch rate {
+        case .film: a = stage.trySubmitFilm(prev: prev, cur: cur, odd: odd, completion: completion)
+        case .film120: a = stage.trySubmitFilm120(prev: prev, cur: cur, completion: completion)
+        default: return completion(nil, NSError(domain: "Motion", code: 4, userInfo: [NSLocalizedDescriptionKey: "film frames need rate .film or .film120"]))
         }
-        if stage.trySubmitFilm(prev: prev, cur: cur, odd: odd, completion: completion) == .busy { completion(nil, MotionFieldStage.busyError) }
+        if a == .busy { completion(nil, MotionFieldStage.busyError) }
     }
     /// The made frame at `phase` between `prev` (0) and `cur` (1): 0.5 at rate `.x2`; 0.25, 0.5 or 0.75 at `.x4`;
-    /// 0.2, 0.4, 0.5, 0.6 or 0.8 at `.film`.
+    /// 0.2, 0.4, 0.5, 0.6 or 0.8 at `.film` and `.film120`.
     /// Other phases complete with an error.
     public func frame(prev: CVPixelBuffer, cur: CVPixelBuffer, phase: Float, completion: @escaping @Sendable (CVPixelBuffer?, Error?) -> Void) {
+        if rate == .film120, let k = [Float(0.2): 0, 0.4: 1, 0.5: 2, 0.6: 3, 0.8: 4][phase] {
+            return filmSubmit(prev: prev, cur: cur, odd: false) { outs, err in completion(outs.map { $0[k] }, err) }
+        }
         if rate == .film {
             let even: [Float: Int] = [0.4: 0, 0.5: 1, 0.8: 2], odd: [Float: Int] = [0.2: 0, 0.6: 2]
             if let k = even[phase] { return filmSubmit(prev: prev, cur: cur, odd: false) { outs, err in completion(outs.map { $0[k] }, err) } }
             if let k = odd[phase] { return filmSubmit(prev: prev, cur: cur, odd: true) { outs, err in completion(outs.map { $0[k] }, err) } }
         }
-        let phases: [Float] = rate == .x4 ? [0.25, 0.5, 0.75] : rate == .film ? [] : [0.5]
+        let phases: [Float] = rate == .x4 ? [0.25, 0.5, 0.75] : rate == .film || rate == .film120 ? [] : [0.5]
         guard let k = phases.firstIndex(of: phase) else {
             return completion(nil, NSError(domain: "Motion", code: 4, userInfo: [NSLocalizedDescriptionKey: "phase \(phase) not made at this rate"]))
         }

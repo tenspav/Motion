@@ -21,6 +21,7 @@ import Motion
 // sit at t = 0.2, 0.4, 0.6, 0.8 and score the made frames (even pass: 0.4 / 0.8, odd pass: 0.2 / 0.6). The gap is
 // twice a real 24 FPS step. Compared with the time-weighted blend of the pair.
 // --film-out OUT.mp4 on a 24 FPS clip: the real 24 -> 60 cadence written as a 60 FPS H.264 file to watch.
+// --film120 with either: rate .film120 (24 -> 120 FPS: all four phases per pair, a 120 FPS file).
 
 let args = Array(CommandLine.arguments.dropFirst())
 func opt(_ k: String) -> String? { args.firstIndex(of: k).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
@@ -33,7 +34,8 @@ guard let path = args.first, !path.hasPrefix("--") else {
 let count = Int(opt("--count") ?? "300") ?? 300
 let start = Double(opt("--start") ?? "0") ?? 0
 let useApple = !args.contains("--no-apple")
-let filmTruth = args.contains("--film")
+let f120 = args.contains("--film120")
+let filmTruth = args.contains("--film") || (f120 && opt("--film-out") == nil)
 let filmOut = opt("--film-out")
 
 /// Blocks until a completion-style call returns.
@@ -171,7 +173,7 @@ func nextFrame() -> CVPixelBuffer? { output.copyNextSampleBuffer().flatMap { CMS
 guard let first = nextFrame() else { print("no frames"); exit(1) }
 let W = CVPixelBufferGetWidth(first), H = CVPixelBufferGetHeight(first)
 if filmTruth || filmOut != nil {
-    guard let m = MotionAI(width: W, height: H, rate: .film) else { print("Motion AI film rate unavailable"); exit(1) }
+    guard let m = MotionAI(width: W, height: H, rate: f120 ? .film120 : .film) else { print("Motion AI film rate unavailable"); exit(1) }
     do { try MotionAI.loadModel() } catch { print("Motion AI model: \(error) (made frames will be dissolves)") }
     try m.start()
     MotionAI.resetStats()
@@ -197,18 +199,18 @@ if filmTruth || filmOut != nil {
         var n: Int64 = 0
         func put(_ b: CVPixelBuffer) {
             while !inp.isReadyForMoreMediaData { usleep(1000) }
-            ad.append(b, withPresentationTime: CMTime(value: n, timescale: 60)); n += 1
+            ad.append(b, withPresentationTime: CMTime(value: n, timescale: f120 ? 120 : 60)); n += 1
         }
         var a = first, k = 0
         while k < count, let b = nextFrame() {
             let odd = k % 2 == 1
-            if !odd { put(a) }
-            for f in film(a, b, odd: odd) ?? [a, a] { put(f) }
+            if !odd || f120 { put(a) }
+            for f in film(a, b, odd: odd) ?? Array(repeating: a, count: f120 ? 4 : 2) { put(f) }
             a = b; k += 1
         }
         inp.markAsFinished()
         let sem = DispatchSemaphore(value: 0); w.finishWriting { sem.signal() }; sem.wait()
-        print("wrote \(filmOut): \(k) source frames -> \(n) frames at 60 FPS")
+        print("wrote \(filmOut): \(k) source frames -> \(n) frames at \(f120 ? 120 : 60) FPS")
     } else {
         var win: [CVPixelBuffer] = [first]
         var sBlend = Score(), sMotion = Score(), k = 0
@@ -216,10 +218,11 @@ if filmTruth || filmOut != nil {
             while win.count < 6, let f = nextFrame() { win.append(f) }
             guard win.count == 6 else { break }
             let la = luma(win[0]), lb = luma(win[5])
-            for odd in [false, true] {
-                let ts: [Float] = odd ? [0.2, 0.6] : [0.4, 0.8], idx = odd ? [1, 3] : [2, 4]
+            for odd in f120 ? [false] : [false, true] {
+                let ts: [Float] = f120 ? [0.2, 0.4, 0.6, 0.8] : odd ? [0.2, 0.6] : [0.4, 0.8]
+                let idx = f120 ? [1, 2, 3, 4] : odd ? [1, 3] : [2, 4]
                 let outs = film(win[0], win[5], odd: odd)
-                for q in 0..<2 {
+                for q in 0..<ts.count {
                     let truth = luma(win[idx[q]]), e = edges(truth, W, H), t = ts[q]
                     let blend = zip(la, lb).map { (1 - t) * $0 + t * $1 }
                     sBlend.add(blend, truth, e)
@@ -229,7 +232,7 @@ if filmTruth || filmOut != nil {
             }
             win.removeFirst(5)
         }
-        print("=== film phases (t = 0.2 / 0.4 / 0.6 / 0.8 vs real frames, gap 5 frames): \(k) pairs, \(W)x\(H), Motion AI \(MotionAI.version) ===")
+        print("=== film\(f120 ? " 120" : "") phases (t = 0.2 / 0.4 / 0.6 / 0.8 vs real frames, gap 5 frames): \(k) pairs, \(W)x\(H), Motion AI \(MotionAI.version) ===")
         print("               Y-PSNR    edge PSNR   steady      p50 ms   p95 ms")
         print("blend (t)    " + sBlend.line)
         print("Motion AI    " + sMotion.line + String(format: "  %7.2f  %7.2f", percentile(ms, 50), percentile(ms, 95)))

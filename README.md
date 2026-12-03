@@ -38,7 +38,7 @@ A game stream arrives at 30 frames per second. Motion AI draws a new frame betwe
 - Never blocks the caller: one pair at a time, a busy pair is refused at once.
 - Never shows a broken frame: a pair the AI cannot finish in time is a plain dissolve of the two real frames; a hard cut repeats the real frame.
 - Optional 30 → 120 FPS mode (three frames per pair) for 120 Hz displays.
-- Film mode: 24 → 60 FPS for movies and series on 60 Hz screens (also 23.976 → 59.94), evenly spaced in time.
+- Film modes: 24 → 60 FPS for movies and series on 60 Hz screens, 24 → 120 FPS on 120 Hz screens (also 23.976 → 59.94 / 119.88), evenly spaced in time.
 
 ## Architecture
 
@@ -119,7 +119,7 @@ if let why = motion.unavailableReason { print("Motion AI off: \(why)") }   // e.
 motion.end()
 ```
 
-- `MotionAI(width:height:rate:)`: `.x2` (one frame per pair, t = 0.5), `.x4` (t = 0.25, 0.5, 0.75 for 120 Hz) or `.film` (24 → 60 FPS, see below).
+- `MotionAI(width:height:rate:)`: `.x2` (one frame per pair, t = 0.5), `.x4` (t = 0.25, 0.5, 0.75 for 120 Hz) `.film` (24 → 60 FPS) or `.film120` (24 → 120 FPS), see below.
 - `frame(prev:cur:phase:completion:)`: one made frame at a phase the rate makes. `interpolate(prev:cur:completion:)` is t = 0.5; `interpolate4(prev:cur:completion:)` returns all three 4x frames in order from one pair's work.
 - `shouldShowNative()`: call once per real frame before submitting (the Neural Engine contention guard).
 - `MotionAI.stats`: AI pairs, held pairs by reason, Neural Engine p50 / p95. `MotionAILog.handler` receives the engine's log lines.
@@ -136,7 +136,9 @@ motion.interpolateFilm(prev: prev, cur: cur, odd: k % 2 == 1) { frames, error in
 }
 ```
 
-Five frames per two source frames, all evenly spaced at 1/60 s. Odd source frames are never shown directly (their moment falls between two refreshes). Letterboxed films are fine: pad them to the full frame size the model takes (1920 × 1080).
+Five frames per two source frames, all evenly spaced at 1/60 s.
+
+**Film 120 (24 → 120 FPS).** `MotionAI(width:height:rate: .film120)`: show every source frame, then the four frames `interpolateFilm` returns (t = 0.2, 0.4, 0.6, 0.8; `odd` is ignored), one per 120 Hz refresh. About 20 to 25 ms per pair on a MacBook Air M2 at 1080p, inside the 41.7 ms a 24 FPS pair leaves. Odd source frames are never shown directly (their moment falls between two refreshes). Letterboxed films are fine: pad them to the full frame size the model takes (1920 × 1080).
 
 Frames must be IOSurface-backed, Metal-compatible bi-planar YCbCr `CVPixelBuffer`s, which is what video decoders give you. The completion runs on a Metal callback queue; keep `prev` and `cur` alive until it fires.
 

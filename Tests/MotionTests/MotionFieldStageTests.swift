@@ -110,6 +110,23 @@ final class MotionFieldStageTests: XCTestCase {
         }
     }
 
+    /// Film 120 (24 -> 120 FPS): five frames per pair, the four shown ones all different.
+    func testFilm120PassesMakeFiveFrames() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("no Metal device") }
+        let m = try XCTUnwrap(MotionFieldStage(size: MotionFieldStage.Size(Self.w, Self.h), film120: true))
+        XCTAssertTrue(m.film120)
+        try m.start(); defer { m.end() }
+        let done = expectation(description: "film 120 frames")
+        nonisolated(unsafe) var out: [CVPixelBuffer]?
+        nonisolated(unsafe) var err: Error?
+        _ = m.trySubmitFilm120(prev: Self.frame(dx: 0), cur: Self.frame(dx: Self.shift)) { o, e in out = o; err = e; done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertNil(err)
+        let o = try XCTUnwrap(out)
+        XCTAssertEqual(o.count, 5)
+        if m.lastOutcome == .made { XCTAssertEqual(Set([0, 1, 3, 4].map { Self.digest(o[$0]) }).count, 4) }
+    }
+
     func testPanMakesAFrame() throws {
         _ = try run(refiner: nil)
     }

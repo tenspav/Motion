@@ -165,7 +165,7 @@ final class MotionAIRefiner: @unchecked Sendable {
     /// point (about 2 ms of GPU at 2x, 5 at 4x on an M2).
     static func budgetMs(phases: Int) -> Double {
         if let b = Double(ProcessInfo.processInfo.environment["MFG_AI_BUDGET"] ?? "") { return b }
-        return phases == 3 ? 12 : 6
+        return phases >= 5 ? 16 : phases == 3 ? 12 : 6
     }
 
     // MARK: instance
@@ -279,7 +279,7 @@ final class MotionAIRefiner: @unchecked Sendable {
             return t
         }
         let rw = RW, rh = RH
-        mids = try (0..<3).map { _ in try tex(.rgba16Float, rw, rh) }
+        mids = try (0..<5).map { _ in try tex(.rgba16Float, rw, rh) }
         zeroGuide = try tex(.rgba16Float, 1, 1, .shared)
         guard let ev = device.makeSharedEvent() else { throw Failure("event") }
         midEvent = ev
@@ -656,7 +656,7 @@ final class MotionAIHook: MotionPairRefiner, @unchecked Sendable {
         }
         guard eligible else { MotionAIRefiner.held(.unsupported, pair: pair); return false }
         guard let r = shared else { MotionAIRefiner.held(.loading, pair: pair); return false }
-        guard r.live, r.fits(width: width, height: height), n == 1 || n == 3 else { MotionAIRefiner.held(.unsupported, pair: pair); return false }
+        guard r.live, r.fits(width: width, height: height), n == 1 || n == 3 || n == 5 else { MotionAIRefiner.held(.unsupported, pair: pair); return false }
         guard r.tryAcquire() else { MotionAIRefiner.held(.busy, pair: pair); return false }
         lock.withLock { held = r; inputs = nil; run = nil; phases = n }
         return true

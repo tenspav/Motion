@@ -8,6 +8,19 @@ The engineering log of [Motion AI](MOTION.md), newest first. Numbers are from a 
 | 1.0-beta | 2026-12-01 | Public package is Motion AI only: three stages, dissolve fallback, contention guard, bundled open-data model |
 
 
+## Film 120: 24 -> 120 FPS (2026-12-03)
+
+**How.** 120 / 24 = 5: every source frame is shown, then the frames at t = 0.2, 0.4, 0.6 and 0.8. One pair's work now runs five passes (0.2, 0.4, 0.5, 0.6, 0.8; the t = 0.5 pass keeps the pair work and its frame is not shown). The phase-own grid scratch and the refiner's per-frame slots went from three to five; the Neural Engine prediction is still one per pair. 2x (38.09 dB) and film 60 (34.74 dB) are unchanged.
+
+**Measured** (MacBook Air M2, 1080p, `motion-bench --film120`, same 60 FPS clips and scoring as film 60):
+
+| Clip | Time-weighted blend (Y / edge / steady) | Motion AI (Y / edge / steady) | Made frames, p50 / p95 |
+|---|---|---|---|
+| Handheld camera, 59.94 FPS | 31.72 / 21.45 / 31.72 dB | **34.26 / 23.02 / 33.35 dB** | 19.9 / 24.4 ms |
+| Fast-cut music video, 60 FPS | 24.49 / 15.61 / 24.61 dB | **25.97** / 14.74 / **24.77** dB | 25.4 / 30.2 ms |
+
+Inside the 41.7 ms of a 24 FPS pair with room to spare. On a 10 s 23.976 FPS drama scene, 231 of 240 pairs were AI frames, 9 dissolves held for fades.
+
 ## Film mode: 24 -> 60 FPS (2026-12-03)
 
 **Why.** Movies and series are 24 FPS (23.976). On a 60 Hz screen the usual 3:2 pulldown shows frames for 50 and 33 ms by turns, which judders on pans. 60 / 24 = 2.5 made frames per source frame, at uneven phases the 2x and 4x modes do not make.
